@@ -1185,7 +1185,7 @@ class YtDlpVideoExtractor(
         val failureReason: String? = null
     )
 
-    private fun tryInstagramFallback(
+    private suspend fun tryInstagramFallback(
         url: String,
         jobDir: File,
         taskId: String,
@@ -1330,7 +1330,11 @@ class YtDlpVideoExtractor(
                             return@use false
                         }
                         if (!resp.isSuccessful || body.isNullOrBlank() || !body.trimStart().startsWith("{")) {
-                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, len=${body?.length ?: 0}")
+                            val errMsg = if (!body.isNullOrBlank() && body.trimStart().startsWith("{")) {
+                                runCatching { JSONObject(body).optString("message").take(200) }.getOrNull()
+                                    ?.takeIf { it.isNotBlank() }?.let { ", message=\"$it\"" }.orEmpty()
+                            } else ""
+                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, len=${body?.length ?: 0}$errMsg")
                             return@use false
                         }
                         val root = JSONObject(body)
@@ -1343,8 +1347,12 @@ class YtDlpVideoExtractor(
                                 val topKeys = buildList {
                                     val iter = root.keys()
                                     while (iter.hasNext() && size < 20) add(iter.next())
-                                }.joinToString(",")
-                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, keys=[$topKeys])")
+                                }
+                                val msgDetail = if ("message" in topKeys) {
+                                    root.optString("message").take(200)
+                                        .takeIf { it.isNotBlank() }?.let { ", message=\"$it\"" }.orEmpty()
+                                } else ""
+                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, keys=[${topKeys.joinToString(",")}]${msgDetail})")
                                 return@use false
                             }
                         val parsed = parseInstagramMediaObject(media)
@@ -1366,29 +1374,44 @@ class YtDlpVideoExtractor(
                 }.getOrDefault(false)
             }
 
-            // 1. JSON API endpoints (authenticated first if cookies exist)
-            val jsonEndpoints = buildList {
-                if (shortcode != null && isReelUrl) {
-                    add(Triple("https://www.instagram.com/reel/$shortcode/?__a=1&__d=dis", "reel?__a=1", browserUserAgent))
-                }
-                add(Triple("${cleanUrl}?__a=1&__d=dis", "?__a=1", browserUserAgent))
-                if (shortcode != null) {
-                    shortcodeToMediaId(shortcode)?.let { mediaId ->
-                        add(Triple("https://i.instagram.com/api/v1/media/$mediaId/info/", "media_info", instagramAppUserAgent))
-                    }
-                    add(
-                        Triple(
-                            "https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=%7B%22shortcode%22%3A%22$shortcode%22%7D",
-                            "graphql",
-                            browserUserAgent
-                        )
-                    )
-                }
+            // 0. yt-dlp metadata dump (--ignore-no-formats-error) for photos & carousels
+            val (ytMetaSlides, ytMetaTitle) = tryYtDlpInstagramMetadataDump(
+                url = url,
+                jobDir = jobDir,
+                taskId = taskId,
+                effectiveCookieText = effectiveCookieText,
+                logBuilder = logBuilder
+            )
+            if (ytMetaSlides.isNotEmpty()) {
+                slides.addAll(ytMetaSlides)
+                if (!ytMetaTitle.isNullOrBlank()) postTitle = ytMetaTitle
             }
-            for ((endpoint, label, ua) in jsonEndpoints) {
-                if (slides.isNotEmpty()) break
-                if (tryJsonEndpoint(endpoint, label, cookieHeader, ua)) break
-                if (!cookieHeader.isNullOrBlank() && tryJsonEndpoint(endpoint, "$label(no-cookie)", null, ua)) break
+
+            // 1. JSON API endpoints (authenticated first if cookies exist)
+            if (slides.isEmpty()) {
+                val jsonEndpoints = buildList {
+                    if (shortcode != null && isReelUrl) {
+                        add(Triple("https://www.instagram.com/reel/$shortcode/?__a=1&__d=dis", "reel?__a=1", browserUserAgent))
+                    }
+                    add(Triple("${cleanUrl}?__a=1&__d=dis", "?__a=1", browserUserAgent))
+                    if (shortcode != null) {
+                        shortcodeToMediaId(shortcode)?.let { mediaId ->
+                            add(Triple("https://i.instagram.com/api/v1/media/$mediaId/info/", "media_info", instagramAppUserAgent))
+                        }
+                        add(
+                            Triple(
+                                "https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=%7B%22shortcode%22%3A%22$shortcode%22%7D",
+                                "graphql",
+                                browserUserAgent
+                            )
+                        )
+                    }
+                }
+                for ((endpoint, label, ua) in jsonEndpoints) {
+                    if (slides.isNotEmpty()) break
+                    if (tryJsonEndpoint(endpoint, label, cookieHeader, ua)) break
+                    if (!cookieHeader.isNullOrBlank() && tryJsonEndpoint(endpoint, "$label(no-cookie)", null, ua)) break
+                }
             }
 
             // 2. HTML + /embed/captioned/ fallback (authenticated first, then cookie-free)
@@ -1687,6 +1710,157 @@ class YtDlpVideoExtractor(
             logBuilder.appendLine("Instagram fallback error: ${it.javaClass.simpleName}: $msg")
             IgFallbackResult(null, "Instagram fallback error: $msg")
         }
+    }
+
+    private suspend fun tryYtDlpInstagramMetadataDump(
+        url: String,
+        jobDir: File,
+        taskId: String,
+        effectiveCookieText: String?,
+        logBuilder: StringBuilder
+    ): Pair<List<IgSlide>, String?> {
+        val slides = mutableListOf<IgSlide>()
+        var extractedTitle: String? = null
+        var tempCookieCopy: File? = null
+        try {
+            ensureInitialized()
+            jobDir.mkdirs()
+            if (!effectiveCookieText.isNullOrBlank()) {
+                tempCookieCopy = File(jobDir, "igmeta_cookies_${taskId}.txt").apply {
+                    writeText(effectiveCookieText)
+                }
+            }
+            val request = YoutubeDLRequest(url).apply {
+                addOption("-j")
+                addOption("--ignore-no-formats-error")
+                addOption("--skip-download")
+                addOption("--no-warnings")
+                addOption("--no-check-certificates")
+                addOption("--user-agent", browserUserAgent)
+                if (tempCookieCopy != null) {
+                    addOption("--cookies", tempCookieCopy.absolutePath)
+                }
+            }
+            val response = YoutubeDL.getInstance().execute(request, "${taskId}_igmeta")
+            val entries = mutableListOf<JSONObject>()
+            response.out.lineSequence().forEach { rawLine ->
+                val line = rawLine.trim()
+                if (!line.startsWith("{")) return@forEach
+                val obj = runCatching { JSONObject(line) }.getOrNull() ?: return@forEach
+                val nested = obj.optJSONArray("entries")
+                if (nested != null && nested.length() > 0) {
+                    for (i in 0 until nested.length()) {
+                        nested.optJSONObject(i)?.let { entries.add(it) }
+                    }
+                } else {
+                    entries.add(obj)
+                }
+            }
+
+            for (entry in entries) {
+                if (extractedTitle == null) {
+                    val candidate = entry.optString("description")
+                        .ifBlank { entry.optString("title") }
+                        .trim()
+                    if (candidate.isNotBlank()) {
+                        extractedTitle = candidate.take(100)
+                    }
+                }
+
+                // Prefer a real video format (vcodec != "none", direct mp4 URL starting with http)
+                var bestCombinedVideoUrl: String? = null
+                var bestCombinedArea = -1L
+                var bestMp4VideoUrl: String? = null
+                var bestMp4Area = -1L
+                var bestOtherVideoUrl: String? = null
+                var bestOtherArea = -1L
+                val formats = entry.optJSONArray("formats")
+                if (formats != null) {
+                    for (i in 0 until formats.length()) {
+                        val fmt = formats.optJSONObject(i) ?: continue
+                        val fmtUrl = fmt.optString("url").unescapeJsonUrl()
+                        if (!fmtUrl.startsWith("http")) continue
+                        val protocol = fmt.optString("protocol").lowercase()
+                        if (protocol.contains("m3u8")) continue
+                        val ext = fmt.optString("ext").lowercase()
+                        val vcodec = fmt.optString("vcodec").lowercase()
+                        val acodec = fmt.optString("acodec").lowercase()
+                        if (vcodec == "none") continue
+                        val isRealVideo = vcodec.isNotBlank() && vcodec != "none"
+                        val isMp4 = ext == "mp4"
+                        if (!isRealVideo && !isMp4) continue
+                        val area = fmt.optLong("width", 0L) * fmt.optLong("height", 0L)
+                        val isCombined = isRealVideo && acodec.isNotBlank() && acodec != "none"
+                        when {
+                            isCombined && isMp4 -> {
+                                if (bestCombinedVideoUrl == null || area > bestCombinedArea) {
+                                    bestCombinedArea = area
+                                    bestCombinedVideoUrl = fmtUrl
+                                }
+                            }
+                            isMp4 -> {
+                                if (bestMp4VideoUrl == null || area > bestMp4Area) {
+                                    bestMp4Area = area
+                                    bestMp4VideoUrl = fmtUrl
+                                }
+                            }
+                            isRealVideo -> {
+                                if (bestOtherVideoUrl == null || area > bestOtherArea) {
+                                    bestOtherArea = area
+                                    bestOtherVideoUrl = fmtUrl
+                                }
+                            }
+                        }
+                    }
+                }
+                val directEntryVideo = entry.optString("url").unescapeJsonUrl().takeIf { u ->
+                    u.startsWith("http") &&
+                        entry.optString("ext").equals("mp4", ignoreCase = true) &&
+                        !entry.optString("vcodec").equals("none", ignoreCase = true)
+                }
+                val videoUrl = bestCombinedVideoUrl ?: bestMp4VideoUrl ?: bestOtherVideoUrl ?: directEntryVideo
+                if (videoUrl != null) {
+                    slides.add(IgSlide(videoUrl, isVideo = true))
+                    continue
+                }
+
+                // Otherwise pick highest-resolution photo from thumbnails, falling back to thumbnail
+                var bestThumbUrl: String? = null
+                var bestThumbArea = -1L
+                val thumbs = entry.optJSONArray("thumbnails")
+                if (thumbs != null) {
+                    for (i in 0 until thumbs.length()) {
+                        val t = thumbs.optJSONObject(i) ?: continue
+                        val u = t.optString("url").unescapeJsonUrl()
+                        if (!u.startsWith("http")) continue
+                        val area = t.optLong("width", 0L) * t.optLong("height", 0L)
+                        if (bestThumbUrl == null || area > bestThumbArea) {
+                            bestThumbArea = area
+                            bestThumbUrl = u
+                        }
+                    }
+                }
+                val photoUrl = bestThumbUrl
+                    ?: entry.optString("thumbnail").unescapeJsonUrl().takeIf { it.startsWith("http") }
+                if (photoUrl != null) {
+                    slides.add(IgSlide(photoUrl, isVideo = false))
+                }
+            }
+
+            val errTail = if (slides.isEmpty() && response.err.isNotBlank()) {
+                " | err: ${response.err.take(400)}"
+            } else ""
+            logBuilder.appendLine(
+                "IG yt-dlp -j --ignore-no-formats-error returned ${entries.size} entry/entries, extracted ${slides.size} slide(s)$errTail"
+            )
+        } catch (t: Throwable) {
+            logBuilder.appendLine(
+                "IG yt-dlp -j --ignore-no-formats-error error: ${t.javaClass.simpleName}: ${t.message?.take(400)}"
+            )
+        } finally {
+            runCatching { tempCookieCopy?.delete() }
+        }
+        return slides to extractedTitle
     }
 
     private fun isAllowedIgMediaUrl(url: String): Boolean {
