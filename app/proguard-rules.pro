@@ -5,3 +5,6 @@
 -keepclassmembers class * extends androidx.room.RoomDatabase {
     void <init>();
 }
+-keepclassmembers class * {
+    @android.webkit.JavascriptInterface <methods>;
+}

@@ -10,12 +10,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.net.HttpURLConnection
+import java.net.URI
 import java.net.URL
+import java.util.concurrent.TimeUnit
 
 class YtDlpVideoExtractor(
     private val context: Context
@@ -30,6 +34,22 @@ class YtDlpVideoExtractor(
     private val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "heic")
     private val browserUserAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+
+    private val httpClient: OkHttpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(45, TimeUnit.SECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+    }
+
+    private val noRedirectClient: OkHttpClient by lazy {
+        httpClient.newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+    }
 
     override suspend fun ensureInitialized() {
         if (initialized) return
@@ -132,8 +152,8 @@ class YtDlpVideoExtractor(
 
             // 4. Platform-specific photo / gallery / carousel fallbacks (full original resolution)
             if (UrlUtils.isRedditUrl(url)) {
-                logBuilder.appendLine("\n[Fallback] Reddit JSON API (videos, single photos & galleries)")
-                val redditMedia = tryRedditJsonFallback(url, jobDir, taskId, cookieHeader, onProgress, logBuilder)
+                logBuilder.appendLine("\n[Fallback] Reddit JSON API (OkHttp + FFmpeg + WebView bridge)")
+                val redditMedia = tryRedditJsonFallback(url, jobDir, taskId, validCookies, onProgress, logBuilder)
                 if (redditMedia != null) return@runCatching redditMedia
             }
 
@@ -267,101 +287,612 @@ class YtDlpVideoExtractor(
         return null
     }
 
-    private fun tryRedditJsonFallback(
+    private suspend fun tryRedditJsonFallback(
         url: String,
         jobDir: File,
         taskId: String,
-        cookieHeader: String?,
+        cookiesFile: File?,
         onProgress: (Float, Long, String) -> Unit,
         logBuilder: StringBuilder
     ): ExtractedMedia? {
+        fun log(msg: String) {
+            synchronized(logBuilder) {
+                logBuilder.appendLine("[Reddit] $msg")
+            }
+        }
+
         return runCatching {
-            val cleanUrl = url.substringBefore('?').trimEnd('/')
-            val jsonUrl = if (cleanUrl.endsWith(".json")) "$cleanUrl?raw_json=1" else "$cleanUrl.json?raw_json=1"
-            val body = httpGetString(jsonUrl, cookieHeader, "android:com.onlyillegal.reelvault:1.0")
-                ?: return null
+            val cookiesText = cookiesFile?.takeIf { it.exists() && it.length() > 10L }
+                ?.let { runCatching { it.readText() }.getOrNull() }
+            val oldRedditCookieHeader = cookiesText?.let {
+                RedditFallbackHelpers.buildCookieHeader(it, RedditFallbackHelpers.OLD_REDDIT_HOST)
+            }
+            log("Input URL: $url")
+            log("UA: ${RedditFallbackHelpers.REDDIT_API_USER_AGENT}")
+            log("Cookies for ${RedditFallbackHelpers.OLD_REDDIT_HOST}: ${RedditFallbackHelpers.summarizeCookieHeader(oldRedditCookieHeader)}")
 
-            val rootArr = JSONArray(body)
-            val post = rootArr.getJSONObject(0)
-                .getJSONObject("data")
-                .getJSONArray("children")
-                .getJSONObject(0)
-                .getJSONObject("data")
+            // 1. Resolve share/short links (/s/..., redd.it, reddit.app.link, v.redd.it)
+            var resolvedUrl = url
+            var shareResolutionBlocked = false
+            if (RedditFallbackHelpers.isRedditShareLink(url)) {
+                log("Detected share/short link — resolving redirects via OkHttp…")
+                val resolved = resolveShareLinkWithOkHttp(url, cookiesText, ::log)
+                resolvedUrl = resolved.finalUrl
+                shareResolutionBlocked = resolved.blocked
+                log("Share resolution result: $resolvedUrl (blocked=$shareResolutionBlocked)")
+            }
 
-            val title = post.optString("title", "Reddit post").take(120)
+            // 2. Canonicalize to old.reddit.com post URL + .json?raw_json=1
+            val canonicalPostUrl = RedditFallbackHelpers.canonicalizeToOldRedditPostUrl(resolvedUrl)
+            val jsonUrl = RedditFallbackHelpers.toOldRedditJsonUrl(resolvedUrl)
+            log("Canonical post URL: ${canonicalPostUrl ?: "(unresolved — using raw path)"}")
+            log("JSON endpoint: $jsonUrl")
 
-            // 1. Multi-photo Reddit Gallery
-            val galleryData = post.optJSONObject("gallery_data")
-            val mediaMetadata = post.optJSONObject("media_metadata")
-            if (galleryData != null && mediaMetadata != null) {
-                val items = galleryData.optJSONArray("items")
-                val downloaded = mutableListOf<File>()
-                if (items != null) {
+            // 3. Request old.reddit.com JSON via OkHttp (with custom Reddit API UA + cookies)
+            var jsonBody: String? = null
+            var needWebViewFallback = shareResolutionBlocked && canonicalPostUrl == null
+            var webViewReason = if (needWebViewFallback) "share-link resolution blocked by WAF" else ""
+
+            if (!needWebViewFallback) {
+                val requestBuilder = Request.Builder()
+                    .url(jsonUrl)
+                    .header("User-Agent", RedditFallbackHelpers.REDDIT_API_USER_AGENT)
+                    .header("Accept", "application/json")
+                if (!oldRedditCookieHeader.isNullOrBlank()) {
+                    requestBuilder.header("Cookie", oldRedditCookieHeader)
+                }
+
+                try {
+                    httpClient.newCall(requestBuilder.build()).execute().use { resp ->
+                        val code = resp.code
+                        val contentType = resp.header("Content-Type")
+                        val body = resp.body?.string().orEmpty()
+                        log("OkHttp GET ${resp.request.url} -> HTTP $code (Content-Type=${contentType ?: "n/a"}, ${body.length} chars)")
+
+                        if (code in 200..299 && RedditFallbackHelpers.isRedditJsonPayload(body)) {
+                            jsonBody = body
+                        } else {
+                            val snippet = body.replace(Regex("""\s+"""), " ").take(350)
+                            log("OkHttp JSON unusable (HTTP $code): $snippet")
+                            if (RedditFallbackHelpers.shouldTriggerWebViewFallback(code, contentType, body)) {
+                                needWebViewFallback = true
+                                webViewReason = "OkHttp returned HTTP $code / non-JSON response"
+                            }
+                        }
+                    }
+                } catch (t: Throwable) {
+                    log("OkHttp JSON request exception: ${t.javaClass.simpleName}: ${t.message}")
+                    needWebViewFallback = true
+                    webViewReason = "OkHttp exception: ${t.message}"
+                }
+            }
+
+            // 4. Off-screen WebView JSON bridge fallback when OkHttp is blocked (403/429/WAF/HTML)
+            if (jsonBody == null && needWebViewFallback) {
+                val webViewTarget = canonicalPostUrl ?: resolvedUrl
+                log("Triggering off-screen WebView JSON bridge ($webViewReason) -> $webViewTarget")
+                val wvResult = RedditWebViewJsonFetcher.fetchPostJson(
+                    context = context,
+                    targetUrl = webViewTarget,
+                    cookiesFile = cookiesFile,
+                    log = ::log
+                )
+                if (!wvResult.jsonBody.isNullOrBlank() && RedditFallbackHelpers.isRedditJsonPayload(wvResult.jsonBody)) {
+                    jsonBody = wvResult.jsonBody
+                    log("WebView JSON bridge succeeded (${wvResult.jsonBody.length} chars from ${wvResult.fetchedUrl})")
+                } else {
+                    log("WebView JSON bridge failed: ${wvResult.error ?: "empty response"}")
+                }
+            }
+
+            val payload = jsonBody ?: run {
+                log("No Reddit JSON payload obtained from OkHttp or WebView bridge.")
+                return null
+            }
+
+            // 5. Parse Reddit post object (with crosspost_parent_list[0] fallback)
+            val primaryPost = extractRedditPostObject(payload) ?: run {
+                val snippet = payload.replace(Regex("""\s+"""), " ").take(300)
+                log("Failed to locate Reddit post object in JSON: $snippet")
+                return null
+            }
+            val crosspost = primaryPost.optJSONArray("crosspost_parent_list")
+                ?.takeIf { it.length() > 0 }
+                ?.optJSONObject(0)
+            val title = primaryPost.optString("title", "Reddit post").ifBlank { "Reddit post" }.take(120)
+            log(
+                "Parsed post: title=\"$title\" over_18=${primaryPost.optBoolean("over_18")} " +
+                    "is_video=${primaryPost.optBoolean("is_video")} is_gallery=${primaryPost.optBoolean("is_gallery")} " +
+                    "has_crosspost=${crosspost != null}"
+            )
+
+            // 6. Try video (secure_media.reddit_video / media.reddit_video) + audio probe + FFmpeg mux
+            val videoCandidates = listOfNotNull(primaryPost, crosspost)
+            for (postObj in videoCandidates) {
+                val redditVideo = postObj.optJSONObject("secure_media")?.optJSONObject("reddit_video")
+                    ?: postObj.optJSONObject("media")?.optJSONObject("reddit_video")
+                    ?: continue
+                val fallbackVideoUrl = redditVideo.optString("fallback_url")
+                    .let(RedditFallbackHelpers::unescapeHtmlAndJson)
+                    .trim()
+                if (fallbackVideoUrl.isBlank()) continue
+
+                val isGif = redditVideo.optBoolean("is_gif", false)
+                log("Found reddit_video: is_gif=$isGif url=$fallbackVideoUrl")
+                val rawVideoFile = File(jobDir, "${taskId}_raw_video.mp4")
+                val videoOk = okHttpDownloadToFile(
+                    urlStr = fallbackVideoUrl,
+                    outFile = rawVideoFile,
+                    cookiesText = cookiesText,
+                    userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                    minBytes = 1024L,
+                    log = ::log
+                ) { pct, eta, line ->
+                    onProgress((pct * 0.8f).coerceIn(0f, 0.8f), eta, line)
+                }
+                if (!videoOk) {
+                    log("Failed to download fallback_url video stream: $fallbackVideoUrl")
+                    continue
+                }
+
+                // Probe and download DASH/CMAF audio stream (skipping only if marked silent GIF)
+                var rawAudioFile: File? = null
+                if (!isGif) {
+                    val audioCandidates = RedditFallbackHelpers.buildRedditAudioCandidateUrls(fallbackVideoUrl)
+                    log("Probing ${audioCandidates.size} audio candidate(s)…")
+                    for (audioUrl in audioCandidates) {
+                        val candidateFile = File(jobDir, "${taskId}_raw_audio.mp4")
+                        val audioOk = okHttpDownloadToFile(
+                            urlStr = audioUrl,
+                            outFile = candidateFile,
+                            cookiesText = cookiesText,
+                            userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                            minBytes = 512L,
+                            log = ::log,
+                            onProgress = null
+                        )
+                        if (audioOk) {
+                            rawAudioFile = candidateFile
+                            log("Matched audio stream: $audioUrl (${candidateFile.length()} B)")
+                            break
+                        } else {
+                            candidateFile.delete()
+                        }
+                    }
+                    if (rawAudioFile == null) {
+                        log("No audio stream found across candidates — post may be silent")
+                    }
+                } else {
+                    log("Video marked is_gif=true — skipping audio probe")
+                }
+
+                val finalVideoFile = if (rawAudioFile != null) {
+                    onProgress(0.88f, 0L, "Muxing audio")
+                    val muxedFile = File(jobDir, "$taskId.mp4")
+                    val muxOk = muxVideoAndAudioWithFfmpeg(rawVideoFile, rawAudioFile, muxedFile, ::log)
+                    if (muxOk && muxedFile.exists() && muxedFile.length() > 1024L) {
+                        rawVideoFile.delete()
+                        rawAudioFile.delete()
+                        log("Mux succeeded: ${muxedFile.name} (${muxedFile.length()} B)")
+                        muxedFile
+                    } else {
+                        muxedFile.delete()
+                        rawAudioFile.delete()
+                        log("Mux failed — returning video-only stream (${rawVideoFile.length()} B)")
+                        rawVideoFile
+                    }
+                } else {
+                    rawVideoFile
+                }
+
+                onProgress(1f, 0L, "Done")
+                return ExtractedMedia(
+                    mediaType = MediaType.VIDEO,
+                    mediaFiles = listOf(finalVideoFile),
+                    thumbFile = null,
+                    title = title,
+                    platform = "Reddit",
+                    durationMs = readDurationMs(finalVideoFile),
+                    fileSizeBytes = finalVideoFile.length()
+                )
+            }
+
+            // 7. Multi-photo Reddit gallery (is_gallery / gallery_data + media_metadata)
+            for (postObj in listOfNotNull(primaryPost, crosspost)) {
+                val mediaMetadata = postObj.optJSONObject("media_metadata") ?: continue
+                val galleryData = postObj.optJSONObject("gallery_data")
+                val galleryUrls = mutableListOf<String>()
+
+                val items = galleryData?.optJSONArray("items")
+                if (items != null && items.length() > 0) {
                     for (i in 0 until items.length()) {
-                        val mediaId = items.getJSONObject(i).optString("media_id")
-                        val meta = mediaMetadata.optJSONObject(mediaId) ?: continue
-                        val source = meta.optJSONObject("s") ?: continue
-                        val imgUrl = source.optString("u").ifBlank { source.optString("gif") }
-                            .replace("&amp;", "&")
-                        if (imgUrl.isNotBlank()) {
-                            onProgress(
-                                (i + 1).toFloat() / items.length().coerceAtLeast(1),
-                                0L,
-                                "Downloading photo ${i + 1}/${items.length()}"
-                            )
-                            val f = downloadDirectImage(imgUrl, jobDir, taskId, i, cookieHeader)
-                            if (f != null) downloaded.add(f)
+                        val mediaId = items.optJSONObject(i)?.optString("media_id").orEmpty()
+                        if (mediaId.isBlank()) continue
+                        extractFullResGalleryUrl(mediaMetadata.optJSONObject(mediaId))?.let {
+                            galleryUrls.add(it)
+                        }
+                    }
+                } else if (postObj.optBoolean("is_gallery", false)) {
+                    val keys = mediaMetadata.keys()
+                    while (keys.hasNext()) {
+                        val mediaId = keys.next()
+                        extractFullResGalleryUrl(mediaMetadata.optJSONObject(mediaId))?.let {
+                            galleryUrls.add(it)
                         }
                     }
                 }
-                if (downloaded.isNotEmpty()) {
-                    logBuilder.appendLine("Reddit gallery succeeded: ${downloaded.size} photos")
-                    return ExtractedMedia(
-                        mediaType = MediaType.PHOTO,
-                        mediaFiles = downloaded,
-                        thumbFile = downloaded.first(),
-                        title = title,
-                        platform = "Reddit",
-                        durationMs = 0L,
-                        fileSizeBytes = downloaded.sumOf { it.length() }
-                    )
+
+                if (galleryUrls.isNotEmpty()) {
+                    log("Found gallery with ${galleryUrls.size} full-res image(s)")
+                    val downloaded = mutableListOf<File>()
+                    galleryUrls.forEachIndexed { idx, imgUrl ->
+                        onProgress(
+                            (idx + 1).toFloat() / galleryUrls.size.coerceAtLeast(1),
+                            0L,
+                            "Downloading photo ${idx + 1}/${galleryUrls.size}"
+                        )
+                        val f = okHttpDownloadImage(
+                            urlStr = imgUrl,
+                            jobDir = jobDir,
+                            taskId = taskId,
+                            index = idx,
+                            cookiesText = cookiesText,
+                            userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                            log = ::log
+                        )
+                        if (f != null) downloaded.add(f)
+                    }
+                    if (downloaded.isNotEmpty()) {
+                        log("Gallery download succeeded: ${downloaded.size}/${galleryUrls.size} photos")
+                        return ExtractedMedia(
+                            mediaType = MediaType.PHOTO,
+                            mediaFiles = downloaded,
+                            thumbFile = downloaded.first(),
+                            title = title,
+                            platform = "Reddit",
+                            durationMs = 0L,
+                            fileSizeBytes = downloaded.sumOf { it.length() }
+                        )
+                    }
                 }
             }
 
-            // 2. Direct single image post (i.redd.it or direct image URL)
-            val dest = post.optString("url_overridden_by_dest").replace("&amp;", "&")
-            if (dest.isNotBlank() && UrlUtils.isDirectImageUrl(dest)) {
-                val f = downloadDirectImage(dest, jobDir, taskId, 0, cookieHeader)
-                if (f != null) {
-                    logBuilder.appendLine("Reddit image succeeded")
-                    return ExtractedMedia(
-                        mediaType = MediaType.PHOTO,
-                        mediaFiles = listOf(f),
-                        thumbFile = f,
-                        title = title,
-                        platform = "Reddit",
-                        durationMs = 0L,
-                        fileSizeBytes = f.length()
+            // 8. Direct single image post (url_overridden_by_dest or url)
+            for (postObj in listOfNotNull(primaryPost, crosspost)) {
+                val dest = postObj.optString("url_overridden_by_dest")
+                    .ifBlank { postObj.optString("url") }
+                    .let(RedditFallbackHelpers::unescapeHtmlAndJson)
+                    .trim()
+                if (dest.isBlank()) continue
+                val destHost = runCatching { URI(dest).host?.lowercase().orEmpty() }.getOrDefault("")
+                if (UrlUtils.isDirectImageUrl(dest) || destHost == "i.redd.it") {
+                    log("Found single image URL: $dest")
+                    onProgress(0.3f, 0L, "Downloading photo")
+                    val f = okHttpDownloadImage(
+                        urlStr = dest,
+                        jobDir = jobDir,
+                        taskId = taskId,
+                        index = 0,
+                        cookiesText = cookiesText,
+                        userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                        log = ::log
                     )
+                    if (f != null) {
+                        log("Single image download succeeded: ${f.name} (${f.length()} B)")
+                        return ExtractedMedia(
+                            mediaType = MediaType.PHOTO,
+                            mediaFiles = listOf(f),
+                            thumbFile = f,
+                            title = title,
+                            platform = "Reddit",
+                            durationMs = 0L,
+                            fileSizeBytes = f.length()
+                        )
+                    }
                 }
             }
 
-            // 3. Direct Reddit video fallback URL if DASH mux failed
-            val fallbackVideo = post.optJSONObject("secure_media")
-                ?.optJSONObject("reddit_video")
-                ?.optString("fallback_url")
-                ?.replace("&amp;", "&")
-            if (!fallbackVideo.isNullOrBlank()) {
-                val v = downloadDirectVideo(fallbackVideo, jobDir, taskId, "Reddit", cookieHeader, onProgress)
-                if (v != null) {
-                    logBuilder.appendLine("Reddit fallback_url video succeeded")
-                    return v.copy(title = title)
-                }
-            }
+            log("Post JSON parsed cleanly, but no downloadable video, gallery, or direct image was found.")
             null
         }.onFailure {
-            logBuilder.appendLine("Reddit JSON fallback error: ${it.message}")
+            log("Unhandled error: ${it.javaClass.simpleName}: ${it.message}")
         }.getOrNull()
+    }
+
+    private data class ShareResolveResult(
+        val finalUrl: String,
+        val blocked: Boolean
+    )
+
+    private fun resolveShareLinkWithOkHttp(
+        startUrl: String,
+        cookiesText: String?,
+        log: (String) -> Unit
+    ): ShareResolveResult {
+        var current = startUrl
+        repeat(8) { hop ->
+            val host = runCatching { URI(current).host?.lowercase().orEmpty() }.getOrDefault("")
+            val cookieHeader = cookiesText?.let { RedditFallbackHelpers.buildCookieHeader(it, host) }
+            val req = Request.Builder()
+                .url(current)
+                .header("User-Agent", RedditFallbackHelpers.REDDIT_API_USER_AGENT)
+                .header("Accept", "text/html,application/json;q=0.9,*/*;q=0.8")
+                .apply {
+                    if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader)
+                }
+                .build()
+            val nextInfo = try {
+                noRedirectClient.newCall(req).execute().use { resp ->
+                    val location = resp.header("Location")
+                    log("Share hop ${hop + 1}: HTTP ${resp.code} $current -> Location=${location ?: "none"}")
+                    when {
+                        resp.code in 300..399 && !location.isNullOrBlank() -> {
+                            val resolved = runCatching { URI(current).resolve(location).toString() }
+                                .getOrDefault(location)
+                            Triple(resolved, false, true)
+                        }
+                        resp.code == 403 || resp.code == 429 || resp.code == 503 || resp.code == 451 -> {
+                            Triple(current, true, false)
+                        }
+                        else -> Triple(current, false, false)
+                    }
+                }
+            } catch (t: Throwable) {
+                log("Share hop ${hop + 1} exception on $current: ${t.javaClass.simpleName}: ${t.message}")
+                return ShareResolveResult(current, blocked = true)
+            }
+
+            current = nextInfo.first
+            if (nextInfo.second) {
+                return ShareResolveResult(current, blocked = true)
+            }
+            if (!nextInfo.third) {
+                return ShareResolveResult(current, blocked = false)
+            }
+            if (RedditFallbackHelpers.canonicalizeToOldRedditPostUrl(current) != null) {
+                return ShareResolveResult(current, blocked = false)
+            }
+        }
+        return ShareResolveResult(current, blocked = false)
+    }
+
+    private fun extractRedditPostObject(payload: String): JSONObject? {
+        val trimmed = payload.trimStart()
+        return runCatching {
+            if (trimmed.startsWith('[')) {
+                val arr = JSONArray(trimmed)
+                arr.optJSONObject(0)
+                    ?.optJSONObject("data")
+                    ?.optJSONArray("children")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("data")
+            } else {
+                val obj = JSONObject(trimmed)
+                obj.optJSONObject("data")
+                    ?.optJSONArray("children")
+                    ?.optJSONObject(0)
+                    ?.optJSONObject("data")
+                    ?: obj
+            }
+        }.getOrNull()
+    }
+
+    private fun extractFullResGalleryUrl(meta: JSONObject?): String? {
+        if (meta == null) return null
+        val source = meta.optJSONObject("s") ?: return null
+        val raw = source.optString("u")
+            .ifBlank { source.optString("gif") }
+            .ifBlank { source.optString("mp4") }
+        return raw.takeIf { it.isNotBlank() }?.let(RedditFallbackHelpers::unescapeHtmlAndJson)
+    }
+
+    private fun okHttpDownloadToFile(
+        urlStr: String,
+        outFile: File,
+        cookiesText: String?,
+        userAgent: String,
+        minBytes: Long,
+        log: (String) -> Unit,
+        onProgress: ((Float, Long, String) -> Unit)?
+    ): Boolean {
+        return runCatching {
+            val host = runCatching { URI(urlStr).host?.lowercase().orEmpty() }.getOrDefault("")
+            val cookieHeader = cookiesText?.let { RedditFallbackHelpers.buildCookieHeader(it, host) }
+            val req = Request.Builder()
+                .url(urlStr)
+                .header("User-Agent", userAgent)
+                .apply {
+                    if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader)
+                }
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val contentType = resp.header("Content-Type")
+                if (!resp.isSuccessful) {
+                    log("GET $urlStr -> HTTP ${resp.code} (Content-Type=${contentType ?: "n/a"})")
+                    return false
+                }
+                val body = resp.body ?: run {
+                    log("GET $urlStr -> empty body")
+                    return false
+                }
+                val total = body.contentLength()
+                var downloaded = 0L
+                val startedAt = System.currentTimeMillis()
+                body.byteStream().use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        var read: Int
+                        while (input.read(buf).also { read = it } != -1) {
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (onProgress != null && total > 0L) {
+                                val pct = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000.0).coerceAtLeast(0.1)
+                                val speed = downloaded / elapsedSec
+                                val eta = if (speed > 0) ((total - downloaded) / speed).toLong() else 0L
+                                onProgress(pct, eta, "Downloading")
+                            }
+                        }
+                    }
+                }
+                log("GET $urlStr -> HTTP ${resp.code} ($downloaded B, Content-Type=${contentType ?: "n/a"})")
+                if (outFile.length() < minBytes) {
+                    outFile.delete()
+                    false
+                } else {
+                    true
+                }
+            }
+        }.onFailure {
+            outFile.delete()
+            log("Download error $urlStr: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(false)
+    }
+
+    private fun okHttpDownloadImage(
+        urlStr: String,
+        jobDir: File,
+        taskId: String,
+        index: Int,
+        cookiesText: String?,
+        userAgent: String,
+        log: (String) -> Unit
+    ): File? {
+        return runCatching {
+            val host = runCatching { URI(urlStr).host?.lowercase().orEmpty() }.getOrDefault("")
+            val cookieHeader = cookiesText?.let { RedditFallbackHelpers.buildCookieHeader(it, host) }
+            val req = Request.Builder()
+                .url(urlStr)
+                .header("User-Agent", userAgent)
+                .apply {
+                    if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader)
+                }
+                .build()
+            httpClient.newCall(req).execute().use { resp ->
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                if (!resp.isSuccessful) {
+                    log("Image GET $urlStr -> HTTP ${resp.code} (Content-Type=$contentType)")
+                    return null
+                }
+                val defaultExt = when {
+                    contentType.contains("png") -> "png"
+                    contentType.contains("webp") -> "webp"
+                    contentType.contains("gif") -> "gif"
+                    contentType.contains("heic") -> "heic"
+                    else -> "jpg"
+                }
+                val ext = UrlUtils.inferExtensionFromUrl(urlStr, defaultExt)
+                val suffix = if (index == 0) "" else "_$index"
+                val outFile = File(jobDir, "${taskId}${suffix}.$ext")
+                val body = resp.body ?: return null
+                body.byteStream().use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        input.copyTo(output, bufferSize = 64 * 1024)
+                    }
+                }
+                log("Image GET $urlStr -> HTTP ${resp.code} (${outFile.length()} B, ext=$ext)")
+                if (outFile.length() < 512L) {
+                    outFile.delete()
+                    null
+                } else {
+                    outFile
+                }
+            }
+        }.onFailure {
+            log("Image download error $urlStr: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrNull()
+    }
+
+    private suspend fun muxVideoAndAudioWithFfmpeg(
+        videoFile: File,
+        audioFile: File,
+        outputFile: File,
+        log: (String) -> Unit
+    ): Boolean {
+        runCatching { ensureInitialized() }
+        val appContext = context.applicationContext
+        val ffmpegBin = File(appContext.applicationInfo.nativeLibraryDir, "libffmpeg.so")
+        if (!ffmpegBin.exists()) {
+            log("FFmpeg binary missing at ${ffmpegBin.absolutePath}")
+            return false
+        }
+        val baseDir = File(appContext.noBackupFilesDir, YoutubeDL.baseName)
+        val packagesDir = File(baseDir, "packages")
+        val ldLibPath = listOf(
+            File(packagesDir, "ffmpeg/usr/lib").absolutePath,
+            File(packagesDir, "python/usr/lib").absolutePath
+        ).joinToString(":")
+
+        val copyCmd = listOf(
+            ffmpegBin.absolutePath, "-y",
+            "-i", videoFile.absolutePath,
+            "-i", audioFile.absolutePath,
+            "-c", "copy",
+            "-movflags", "+faststart",
+            outputFile.absolutePath
+        )
+        if (runFfmpegProcess(copyCmd, ldLibPath, appContext.cacheDir.absolutePath, "stream-copy", log)) {
+            return true
+        }
+
+        // Fallback if container/codec rejects stream copy (re-encode audio to AAC only, keep video untouched)
+        outputFile.delete()
+        val aacCmd = listOf(
+            ffmpegBin.absolutePath, "-y",
+            "-i", videoFile.absolutePath,
+            "-i", audioFile.absolutePath,
+            "-c:v", "copy",
+            "-c:a", "aac",
+            "-b:a", "192k",
+            "-movflags", "+faststart",
+            outputFile.absolutePath
+        )
+        return runFfmpegProcess(aacCmd, ldLibPath, appContext.cacheDir.absolutePath, "copy-video+aac", log)
+    }
+
+    private fun runFfmpegProcess(
+        command: List<String>,
+        ldLibraryPath: String,
+        tmpDir: String,
+        label: String,
+        log: (String) -> Unit
+    ): Boolean {
+        return runCatching {
+            log("FFmpeg ($label): ${command.drop(1).joinToString(" ")}")
+            val pb = ProcessBuilder(command).apply {
+                redirectErrorStream(true)
+                environment()["LD_LIBRARY_PATH"] = ldLibraryPath
+                environment()["TMPDIR"] = tmpDir
+            }
+            val process = pb.start()
+            val outputBuf = StringBuilder()
+            val readerThread = Thread {
+                runCatching {
+                    process.inputStream.bufferedReader().useLines { lines ->
+                        lines.forEach { line ->
+                            if (outputBuf.length < 4000) {
+                                outputBuf.appendLine(line)
+                            }
+                        }
+                    }
+                }
+            }.apply { start() }
+
+            val finished = process.waitFor(90, TimeUnit.SECONDS)
+            if (!finished) {
+                process.destroyForcibly()
+                readerThread.join(1000)
+                log("FFmpeg ($label) timed out after 90s")
+                return false
+            }
+            readerThread.join(2000)
+            val exitCode = process.exitValue()
+            val tail = outputBuf.toString().trim().takeLast(600)
+            log("FFmpeg ($label) exited with code=$exitCode${if (tail.isNotBlank()) " | output: $tail" else ""}")
+            exitCode == 0
+        }.onFailure {
+            log("FFmpeg ($label) exception: ${it.javaClass.simpleName}: ${it.message}")
+        }.getOrDefault(false)
     }
 
     private fun tryInstagramFallback(
@@ -561,23 +1092,10 @@ class YtDlpVideoExtractor(
     }
 
     private fun buildCookieHeaderForUrl(cookiesFile: File, url: String): String? {
-        val host = runCatching { java.net.URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
         if (host.isBlank()) return null
-        val pairs = mutableListOf<String>()
-        runCatching {
-            cookiesFile.forEachLine { line ->
-                val trimmed = line.trim()
-                if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEachLine
-                val parts = trimmed.split('\t')
-                if (parts.size >= 7) {
-                    val domain = parts[0].trimStart('.').lowercase()
-                    if (host == domain || host.endsWith(".$domain")) {
-                        pairs.add("${parts[5]}=${parts[6]}")
-                    }
-                }
-            }
-        }
-        return pairs.takeIf { it.isNotEmpty() }?.joinToString("; ")
+        val text = runCatching { cookiesFile.readText() }.getOrNull() ?: return null
+        return RedditFallbackHelpers.buildCookieHeader(text, host)
     }
 
     private fun readTitleFromInfoJson(jsonFile: File?): String {
@@ -593,14 +1111,16 @@ class YtDlpVideoExtractor(
         return rawName.replace('_', ' ').replace('-', ' ').trim().ifBlank { fallback }.take(120)
     }
 
-    private fun String.unescapeJsonUrl(): String =
-        this.replace("\\/", "/").replace("\\u0026", "&").replace("&amp;", "&")
+    private fun String.unescapeJsonUrl(): String = RedditFallbackHelpers.unescapeHtmlAndJson(this)
 
     private fun buildFriendlyErrorSummary(platform: String, raw: String?, hasCookies: Boolean): String {
         val msg = raw.orEmpty()
         return when {
             msg.contains("Your yt-dlp version", true) || msg.contains("older than", true) ->
                 "yt-dlp outdated — tap Update Extractor (Nightly) in Settings"
+            msg.contains("unable to access the Reddit API", true) || msg.contains("blocked by network security", true) ->
+                if (hasCookies) "Reddit blocked API/IP — check log & re-login in Settings"
+                else "Reddit blocked API/IP — sign in via Session Login in Settings"
             msg.contains("login", true) || msg.contains("cookies", true) || msg.contains("Sign in", true) ->
                 if (hasCookies) "$platform rejected session cookies — re-login in Settings"
                 else "$platform requires login — import cookies in Settings"

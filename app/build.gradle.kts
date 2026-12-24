@@ -108,6 +108,7 @@ dependencies {
 
     implementation(libs.youtubedl.android.library)
     implementation(libs.youtubedl.android.ffmpeg)
+    implementation(libs.okhttp)
 
     testImplementation(libs.junit)
 }

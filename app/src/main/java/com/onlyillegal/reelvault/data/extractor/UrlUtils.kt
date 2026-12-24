@@ -38,7 +38,8 @@ object UrlUtils {
 
     fun isRedditUrl(url: String): Boolean {
         val host = hostOf(url)
-        return host.contains("reddit.com") || host.contains("redd.it") || host.contains("v.redd.it")
+        return host.contains("reddit.com") || host.contains("redd.it") ||
+            host.contains("v.redd.it") || host.contains("reddit.app.link")
     }
 
     fun isYouTubeUrl(url: String): Boolean {
