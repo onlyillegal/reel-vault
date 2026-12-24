@@ -152,7 +152,7 @@ object RedditFallbackHelpers {
             }
         }
         byName["over18"] = "1"
-        return byName.entries.joinToString("; ") { "${it.first}=${it.second}" }
+        return byName.entries.joinToString("; ") { "${it.key}=${it.value}" }
     }
 
     /**
