@@ -1,0 +1,510 @@
+package com.onlyillegal.reelvault.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.Spring
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.spring
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
+import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.SmartDisplay
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Icon
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import com.onlyillegal.reelvault.data.db.DownloadStatus
+import com.onlyillegal.reelvault.data.db.DownloadTaskEntity
+import com.onlyillegal.reelvault.data.db.VaultCategory
+import com.onlyillegal.reelvault.data.extractor.UrlUtils
+import com.onlyillegal.reelvault.ui.components.FormatUtils
+import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
+import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
+import com.onlyillegal.reelvault.ui.theme.VaultColors
+
+@Composable
+fun AddScreen(
+    tasks: List<DownloadTaskEntity>,
+    onEnqueue: (url: String, category: VaultCategory) -> Unit,
+    onRetry: (DownloadTaskEntity) -> Unit,
+    onDismiss: (DownloadTaskEntity) -> Unit,
+    onOpenSettings: () -> Unit,
+    onShowMessage: (String) -> Unit
+) {
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
+    val keyboard = LocalSoftwareKeyboardController.current
+    val focusRequester = remember { FocusRequester() }
+
+    var inputVisible by remember { mutableStateOf(false) }
+    var urlText by remember { mutableStateOf("") }
+    var requestFocusTick by remember { mutableStateOf(0) }
+
+    LaunchedEffect(requestFocusTick) {
+        if (requestFocusTick > 0 && inputVisible) {
+            runCatching {
+                focusRequester.requestFocus()
+                keyboard?.show()
+            }
+        }
+    }
+
+    val isUrlValid = UrlUtils.extractFirstUrl(urlText) != null
+
+    fun triggerAddLink() {
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        val clip = clipboard.getText()?.text
+        val foundUrl = UrlUtils.extractFirstUrl(clip)
+        if (foundUrl != null) {
+            urlText = foundUrl
+            inputVisible = true
+        } else {
+            inputVisible = true
+            requestFocusTick++
+        }
+    }
+
+    fun submitCategory(category: VaultCategory) {
+        val cleaned = UrlUtils.extractFirstUrl(urlText)
+        if (cleaned == null) {
+            onShowMessage("Paste a valid link first")
+            requestFocusTick++
+            return
+        }
+        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+        onEnqueue(cleaned, category)
+        urlText = ""
+        inputVisible = false
+        keyboard?.hide()
+        onShowMessage(if (category == VaultCategory.NSFW) "Queued privately" else "Queued to vault")
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(VaultColors.PitchBlack)
+            .statusBarsPadding()
+            .imePadding()
+    ) {
+        // Subtle top-right Settings gear icon
+        LiquidGlassIconButton(
+            onClick = onOpenSettings,
+            size = 42.dp,
+            fillColor = VaultColors.GlassFillSubtle,
+            modifier = Modifier
+                .align(Alignment.TopEnd)
+                .padding(top = 12.dp, end = 16.dp)
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.Settings,
+                contentDescription = "Settings",
+                tint = VaultColors.TextSecondary,
+                modifier = Modifier.size(20.dp)
+            )
+        }
+
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Spacer(modifier = Modifier.weight(if (tasks.isEmpty()) 1f else 0.72f))
+
+            // Hero Center Liquid Glass "Add Link" Button
+            val heroInteraction = remember { MutableInteractionSource() }
+            val heroPressed by heroInteraction.collectIsPressedAsState()
+            val heroScale by animateFloatAsState(
+                targetValue = if (heroPressed) 0.95f else 1f,
+                animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+                label = "heroScale"
+            )
+
+            LiquidGlassSurface(
+                modifier = Modifier
+                    .height(68.dp)
+                    .width(230.dp)
+                    .graphicsLayer {
+                        scaleX = heroScale
+                        scaleY = heroScale
+                    }
+                    .clickable(
+                        interactionSource = heroInteraction,
+                        indication = null,
+                        onClick = ::triggerAddLink
+                    ),
+                shape = RoundedCornerShape(34.dp),
+                fillColor = VaultColors.GlassFillStrong,
+                borderColor = VaultColors.GlassBorderSpecular,
+                borderWidth = 1.dp,
+                specularAlpha = 0.14f
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = if (inputVisible) Icons.Rounded.ContentPaste else Icons.Rounded.Add,
+                        contentDescription = null,
+                        tint = VaultColors.TextPrimary,
+                        modifier = Modifier.size(24.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Text(
+                        text = if (inputVisible) "Paste Link" else "Add Link",
+                        style = MaterialTheme.typography.titleMedium.copy(
+                            fontSize = 18.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            letterSpacing = (-0.3).sp
+                        ),
+                        color = VaultColors.TextPrimary
+                    )
+                }
+            }
+
+            // Sleek Liquid Glass URL Input Bar + 1-Tap Category Buttons
+            AnimatedVisibility(
+                visible = inputVisible,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(top = 18.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally
+                ) {
+                    LiquidGlassSurface(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(54.dp),
+                        shape = RoundedCornerShape(27.dp),
+                        fillColor = VaultColors.GlassFill,
+                        borderColor = if (isUrlValid) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 18.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Box(modifier = Modifier.weight(1f)) {
+                                if (urlText.isEmpty()) {
+                                    Text(
+                                        text = "https://...",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = VaultColors.TextTertiary
+                                    )
+                                }
+                                BasicTextField(
+                                    value = urlText,
+                                    onValueChange = { urlText = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodyMedium.copy(
+                                        color = VaultColors.TextPrimary
+                                    ),
+                                    cursorBrush = SolidColor(VaultColors.TextPrimary),
+                                    keyboardOptions = KeyboardOptions(
+                                        keyboardType = KeyboardType.Uri,
+                                        imeAction = ImeAction.Done
+                                    ),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = { keyboard?.hide() }
+                                    ),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .focusRequester(focusRequester)
+                                )
+                            }
+
+                            if (urlText.isNotEmpty()) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clickable { urlText = "" },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Close,
+                                        contentDescription = "Clear",
+                                        tint = VaultColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            } else {
+                                Box(
+                                    modifier = Modifier
+                                        .size(30.dp)
+                                        .clickable {
+                                            clipboard.getText()?.text?.let { urlText = it.trim() }
+                                        },
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentPaste,
+                                        contentDescription = "Paste",
+                                        tint = VaultColors.TextSecondary,
+                                        modifier = Modifier.size(18.dp)
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    Spacer(modifier = Modifier.height(14.dp))
+
+                    // Two prominent 1-tap Liquid Glass destination buttons (icon-only, matching dock)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(58.dp)
+                                .clickable(enabled = isUrlValid) { submitCategory(VaultCategory.SFW) },
+                            shape = RoundedCornerShape(22.dp),
+                            fillColor = if (isUrlValid) VaultColors.GlassFillStrong else VaultColors.GlassFillSubtle,
+                            borderColor = if (isUrlValid) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder,
+                            specularAlpha = if (isUrlValid) 0.12f else 0.04f
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SmartDisplay,
+                                contentDescription = "Save to SFW",
+                                tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
+                                modifier = Modifier.size(28.dp)
+                            )
+                        }
+
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(58.dp)
+                                .clickable(enabled = isUrlValid) { submitCategory(VaultCategory.NSFW) },
+                            shape = RoundedCornerShape(22.dp),
+                            fillColor = if (isUrlValid) VaultColors.GlassFillStrong else VaultColors.GlassFillSubtle,
+                            borderColor = if (isUrlValid) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder,
+                            specularAlpha = if (isUrlValid) 0.12f else 0.04f
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Lock,
+                                contentDescription = "Save privately",
+                                tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            if (tasks.isNotEmpty()) {
+                Spacer(modifier = Modifier.height(28.dp))
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f),
+                    contentPadding = PaddingValues(bottom = 112.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    items(tasks, key = { it.id }) { task ->
+                        DownloadQueueRow(
+                            task = task,
+                            onRetry = { onRetry(task) },
+                            onDismiss = { onDismiss(task) }
+                        )
+                    }
+                }
+            } else {
+                Spacer(modifier = Modifier.weight(1.1f))
+                Spacer(modifier = Modifier.height(92.dp))
+            }
+        }
+    }
+}
+
+@Composable
+private fun DownloadQueueRow(
+    task: DownloadTaskEntity,
+    onRetry: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val isNsfw = task.category == VaultCategory.NSFW
+    val displayTitle = if (isNsfw) "Private clip" else task.title.ifBlank { "${task.platform} clip" }
+    val statusText = when (task.status) {
+        DownloadStatus.QUEUED -> "Queued"
+        DownloadStatus.EXTRACTING -> "Preparing..."
+        DownloadStatus.DOWNLOADING -> {
+            val pct = (task.progress * 100).toInt().coerceIn(0, 100)
+            val eta = FormatUtils.formatEta(task.etaSeconds)
+            if (eta.isNotEmpty()) "$pct%  •  $eta" else "$pct%"
+        }
+        DownloadStatus.FAILED -> task.errorMessage?.take(60) ?: "Failed"
+        DownloadStatus.COMPLETED -> "Saved"
+    }
+
+    LiquidGlassSurface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        fillColor = VaultColors.GlassFillSubtle,
+        borderColor = if (task.status == DownloadStatus.FAILED) {
+            VaultColors.SubtleDanger.copy(alpha = 0.35f)
+        } else {
+            VaultColors.GlassBorder
+        },
+        blurRadiusPx = 16f
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Box(
+                modifier = Modifier.size(32.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                when (task.status) {
+                    DownloadStatus.QUEUED, DownloadStatus.EXTRACTING -> {
+                        CircularProgressIndicator(
+                            modifier = Modifier.size(28.dp),
+                            strokeWidth = 2.dp,
+                            color = VaultColors.TextPrimary.copy(alpha = 0.75f),
+                            trackColor = Color.White.copy(alpha = 0.1f)
+                        )
+                    }
+                    DownloadStatus.DOWNLOADING -> {
+                        CircularProgressIndicator(
+                            progress = { task.progress.coerceIn(0.05f, 1f) },
+                            modifier = Modifier.size(28.dp),
+                            strokeWidth = 2.2.dp,
+                            color = VaultColors.TextPrimary,
+                            trackColor = Color.White.copy(alpha = 0.12f)
+                        )
+                    }
+                    DownloadStatus.FAILED -> {
+                        Box(
+                            modifier = Modifier
+                                .size(28.dp)
+                                .background(VaultColors.SubtleDanger.copy(alpha = 0.16f), CircleShape),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = null,
+                                tint = VaultColors.SubtleDanger,
+                                modifier = Modifier.size(16.dp)
+                            )
+                        }
+                    }
+                    DownloadStatus.COMPLETED -> Unit
+                }
+                if (task.status != DownloadStatus.FAILED) {
+                    Icon(
+                        imageVector = if (isNsfw) Icons.Rounded.Lock else Icons.Rounded.SmartDisplay,
+                        contentDescription = null,
+                        tint = VaultColors.TextSecondary,
+                        modifier = Modifier.size(12.dp)
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.width(12.dp))
+
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = displayTitle,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = FontWeight.Medium,
+                    color = VaultColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = statusText,
+                    style = MaterialTheme.typography.labelMedium,
+                    color = if (task.status == DownloadStatus.FAILED) VaultColors.SubtleDanger
+                    else VaultColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            if (task.status == DownloadStatus.FAILED) {
+                Icon(
+                    imageVector = Icons.Rounded.Refresh,
+                    contentDescription = "Retry",
+                    tint = VaultColors.TextPrimary,
+                    modifier = Modifier
+                        .size(34.dp)
+                        .clickable(onClick = onRetry)
+                        .padding(6.dp)
+                )
+            }
+
+            Icon(
+                imageVector = Icons.Rounded.Close,
+                contentDescription = "Dismiss",
+                tint = VaultColors.TextTertiary,
+                modifier = Modifier
+                    .size(32.dp)
+                    .clickable(onClick = onDismiss)
+                    .padding(6.dp)
+            )
+        }
+    }
+}

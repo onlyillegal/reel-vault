@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">ReelVault</string>
+    <string name="cookie_login_title">Session Login</string>
+    <string name="share_shortcut_sfw_short">Vault</string>
+    <string name="share_shortcut_sfw_long">Save to Vault</string>
+    <string name="share_shortcut_nsfw_short">Private</string>
+    <string name="share_shortcut_nsfw_long">Save to Private</string>
+</resources>
