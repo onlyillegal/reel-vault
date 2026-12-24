@@ -100,10 +100,27 @@ class MainActivity : FragmentActivity() {
                 val scope = rememberCoroutineScope()
                 val lifecycleOwner = LocalLifecycleOwner.current
 
-                val sfwAll by reelDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
-                val nsfwAll by reelDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
+                val pageSize = 60
+                var sfwLoadedLimit by remember { mutableStateOf(pageSize) }
+                var nsfwLoadedLimit by remember { mutableStateOf(pageSize) }
+
+                val sfwAll by reelDao.observeByCategoryLimit(VaultCategory.SFW, sfwLoadedLimit).collectAsState(emptyList())
+                val nsfwAll by reelDao.observeByCategoryLimit(VaultCategory.NSFW, nsfwLoadedLimit).collectAsState(emptyList())
+                val sfwTotalCount by reelDao.observeCountByCategory(VaultCategory.SFW).collectAsState(0)
+                val nsfwTotalCount by reelDao.observeCountByCategory(VaultCategory.NSFW).collectAsState(0)
                 val downloadTasks by taskDao.observeActiveAndFailed().collectAsState(emptyList())
                 val settings by prefs.settingsFlow.collectAsState(VaultSettings())
+
+                val loadMoreSfw: () -> Unit = {
+                    if (sfwLoadedLimit < sfwTotalCount) {
+                        sfwLoadedLimit += pageSize
+                    }
+                }
+                val loadMoreNsfw: () -> Unit = {
+                    if (nsfwLoadedLimit < nsfwTotalCount) {
+                        nsfwLoadedLimit += pageSize
+                    }
+                }
 
                 val sfwVideos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.VIDEO } }
                 val sfwPhotos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.PHOTO } }
@@ -467,6 +484,7 @@ class MainActivity : FragmentActivity() {
                                             onBatchSaveToGallery = ::batchSaveToGallery,
                                             onBatchMoveCategory = ::batchMoveCategory,
                                             onBatchDelete = ::batchDelete,
+                                            onLoadMore = loadMoreSfw,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -497,6 +515,7 @@ class MainActivity : FragmentActivity() {
                                                 }
                                             },
                                             onCopyLink = ::showToast,
+                                            onLoadMore = loadMoreSfw,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -527,6 +546,7 @@ class MainActivity : FragmentActivity() {
                                                 }
                                             },
                                             onCopyLink = ::showToast,
+                                            onLoadMore = loadMoreSfw,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -585,6 +605,7 @@ class MainActivity : FragmentActivity() {
                                                 onBatchSaveToGallery = ::batchSaveToGallery,
                                                 onBatchMoveCategory = ::batchMoveCategory,
                                                 onBatchDelete = ::batchDelete,
+                                                onLoadMore = loadMoreNsfw,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -615,6 +636,7 @@ class MainActivity : FragmentActivity() {
                                                     }
                                                 },
                                                 onCopyLink = ::showToast,
+                                                onLoadMore = loadMoreNsfw,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -645,6 +667,7 @@ class MainActivity : FragmentActivity() {
                                                     }
                                                 },
                                                 onCopyLink = ::showToast,
+                                                onLoadMore = loadMoreNsfw,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }

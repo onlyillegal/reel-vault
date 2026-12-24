@@ -14,6 +14,12 @@ interface ReelDao {
     @Query("SELECT * FROM reels WHERE category = :category ORDER BY createdAt DESC")
     fun observeByCategory(category: VaultCategory): Flow<List<ReelEntity>>
 
+    @Query("SELECT * FROM reels WHERE category = :category ORDER BY createdAt DESC LIMIT :limit")
+    fun observeByCategoryLimit(category: VaultCategory, limit: Int): Flow<List<ReelEntity>>
+
+    @Query("SELECT COUNT(*) FROM reels WHERE category = :category")
+    fun observeCountByCategory(category: VaultCategory): Flow<Int>
+
     @Query("SELECT * FROM reels WHERE id = :id LIMIT 1")
     suspend fun getById(id: String): ReelEntity?
 

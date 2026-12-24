@@ -133,6 +133,7 @@ fun VaultFeedScreen(
     onDelete: (ReelEntity) -> Unit,
     onMarkWatched: (ReelEntity) -> Unit,
     onCopyLink: (String) -> Unit,
+    onLoadMore: () -> Unit = {},
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
     val config = LocalGlassConfig.current
@@ -160,6 +161,13 @@ fun VaultFeedScreen(
 
     LaunchedEffect(exportConfirmAction) {
         onNsfwExportConfirmChange(exportConfirmAction != null)
+    }
+
+    // End-proximity prefetching: automatically load next page when within 3 items of the end
+    LaunchedEffect(pagerState.currentPage, reels.size) {
+        if (reels.isNotEmpty() && pagerState.currentPage >= reels.size - 3) {
+            onLoadMore()
+        }
     }
 
     LaunchedEffect(pagerState.currentPage) {
@@ -194,7 +202,7 @@ fun VaultFeedScreen(
                 muted = isMuted
             )
             onMarkWatched(currentItem)
-        } else {
+        } else if (currentItem?.mediaType != MediaType.PHOTO) {
             player.pause()
         }
     }
@@ -234,6 +242,8 @@ fun VaultFeedScreen(
         return
     }
 
+    val videoSlideExts = remember { setOf("mp4", "mkv", "webm", "mov", "m4v") }
+
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -250,30 +260,75 @@ fun VaultFeedScreen(
             val isCurrent = page == pagerState.currentPage
 
             if (item.mediaType == MediaType.PHOTO) {
-                // Static photo or multi-image carousel inside the unified vertical feed
+                // Static photo or multi-slide (photo/video) carousel inside the unified vertical feed
                 val slidePaths = remember(item.id, item.carouselPaths, item.localVideoPath) {
                     item.allMediaPaths()
                 }
                 if (slidePaths.size > 1) {
                     val carouselState = rememberPagerState(pageCount = { slidePaths.size })
+                    val activeSlidePath = slidePaths.getOrNull(carouselState.currentPage)
+                    val activeSlideIsVideo = activeSlidePath != null &&
+                        File(activeSlidePath).extension.lowercase() in videoSlideExts
+                    LaunchedEffect(isCurrent, activeSlidePath, activeSlideIsVideo, isMuted, autoNext) {
+                        if (isCurrent && activeSlideIsVideo && activeSlidePath != null) {
+                            player.playLocalFile(path = activeSlidePath, loop = true, muted = isMuted)
+                        } else if (isCurrent && !activeSlideIsVideo) {
+                            player.pause()
+                        }
+                    }
+
                     HorizontalPager(
                         state = carouselState,
                         userScrollEnabled = zoomScale <= 1.02f,
                         modifier = Modifier.fillMaxSize(),
                         key = { sIdx -> "${item.id}_slide_$sIdx" }
                     ) { sIdx ->
-                        ZoomablePhotoPage(
-                            filePath = slidePaths[sIdx],
-                            pinchToZoomEnabled = pinchToZoomEnabled,
-                            onZoomChanged = { zoomed ->
-                                if (isCurrent && sIdx == carouselState.currentPage) {
-                                    zoomScale = if (zoomed) 2f else 1f
-                                }
-                            },
-                            onSingleTap = {}
-                        )
+                        val path = slidePaths.getOrNull(sIdx) ?: return@HorizontalPager
+                        val isVideoSlide = File(path).extension.lowercase() in videoSlideExts
+                        if (isVideoSlide && isCurrent && sIdx == carouselState.currentPage) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(VaultColors.PitchBlack),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                AndroidView(
+                                    factory = { ctx ->
+                                        PlayerView(ctx).apply {
+                                            useController = false
+                                            resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                            setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                            layoutParams = FrameLayout.LayoutParams(
+                                                ViewGroup.LayoutParams.MATCH_PARENT,
+                                                ViewGroup.LayoutParams.MATCH_PARENT
+                                            )
+                                            this.player = player.exoPlayer
+                                        }
+                                    },
+                                    update = { view ->
+                                        view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                        if (view.player !== player.exoPlayer) view.player = player.exoPlayer
+                                    },
+                                    modifier = Modifier.fillMaxSize()
+                                )
+                            }
+                        } else {
+                            ZoomablePhotoPage(
+                                filePath = path,
+                                pinchToZoomEnabled = pinchToZoomEnabled,
+                                onZoomChanged = { zoomed ->
+                                    if (isCurrent && sIdx == carouselState.currentPage) {
+                                        zoomScale = if (zoomed) 2f else 1f
+                                    }
+                                },
+                                onSingleTap = {}
+                            )
+                        }
                     }
                 } else {
+                    LaunchedEffect(isCurrent) {
+                        if (isCurrent) player.pause()
+                    }
                     ZoomablePhotoPage(
                         filePath = slidePaths.firstOrNull() ?: item.localVideoPath,
                         pinchToZoomEnabled = pinchToZoomEnabled,

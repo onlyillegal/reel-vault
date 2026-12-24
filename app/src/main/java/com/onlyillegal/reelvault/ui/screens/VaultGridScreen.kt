@@ -26,6 +26,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
@@ -50,6 +51,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -71,6 +73,7 @@ import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
 
@@ -91,6 +94,7 @@ fun VaultGridScreen(
     onBatchSaveToGallery: (List<ReelEntity>) -> Unit,
     onBatchMoveCategory: (List<ReelEntity>) -> Unit,
     onBatchDelete: (List<ReelEntity>) -> Unit,
+    onLoadMore: () -> Unit = {},
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
     val config = LocalGlassConfig.current
@@ -240,6 +244,11 @@ fun VaultGridScreen(
                 }
 
                 if (pageItems.isEmpty()) {
+                    LaunchedEffect(pageFilter, pageItems.size, allItems.size) {
+                        if (pageFilter != MediaFilter.ALL && allItems.isNotEmpty()) {
+                            onLoadMore()
+                        }
+                    }
                     Box(
                         modifier = Modifier.fillMaxSize(),
                         contentAlignment = Alignment.Center
@@ -256,8 +265,20 @@ fun VaultGridScreen(
                     }
                 } else {
                     // Bottom-anchored LazyVerticalGrid: newest items (index 0) sit at the bottom;
-                    // scrolling upward reveals older items.
+                    // scrolling upward reveals older items and prefetches the next batch seamlessly.
+                    val gridState = rememberLazyGridState()
+                    LaunchedEffect(gridState, pageItems.size) {
+                        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+                            .distinctUntilChanged()
+                            .collect { lastVisible ->
+                                if (pageItems.isNotEmpty() && lastVisible >= pageItems.size - 4) {
+                                    onLoadMore()
+                                }
+                            }
+                    }
+
                     LazyVerticalGrid(
+                        state = gridState,
                         columns = GridCells.Fixed(columns.coerceIn(2, 4)),
                         reverseLayout = true,
                         contentPadding = PaddingValues(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 108.dp),
@@ -265,7 +286,11 @@ fun VaultGridScreen(
                         verticalArrangement = Arrangement.spacedBy(2.dp),
                         modifier = Modifier.fillMaxSize()
                     ) {
-                        items(pageItems, key = { it.id }) { item ->
+                        items(
+                            items = pageItems,
+                            key = { it.id },
+                            contentType = { it.mediaType }
+                        ) { item ->
                             val isSelected = item.id in selectedIds
                             val isVideo = item.mediaType == MediaType.VIDEO
 

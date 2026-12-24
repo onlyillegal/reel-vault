@@ -173,14 +173,23 @@ class DownloadWorker(
                         )
                     )
                 } else {
-                    extracted.mediaFiles.forEachIndexed { idx, srcPhoto ->
-                        val ext = srcPhoto.extension.lowercase().ifBlank { "jpg" }
-                        val targetPhoto = storage.photoFileFor(category, taskId, idx, ext)
-                        moveFile(srcPhoto, targetPhoto)
-                        savedPaths.add(targetPhoto.absolutePath)
-                        totalBytes += targetPhoto.length()
+                    val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v")
+                    extracted.mediaFiles.forEachIndexed { idx, srcSlide ->
+                        val ext = srcSlide.extension.lowercase().ifBlank { "jpg" }
+                        val targetSlide = storage.photoFileFor(category, taskId, idx, ext)
+                        moveFile(srcSlide, targetSlide)
+                        savedPaths.add(targetSlide.absolutePath)
+                        totalBytes += targetSlide.length()
                     }
-                    val primaryPhoto = savedPaths.first()
+                    val primarySlide = savedPaths.first()
+                    val primaryFile = File(primarySlide)
+                    val thumbPath = if (primaryFile.extension.lowercase() in videoExts) {
+                        val generated = storage.thumbFileFor(category, taskId)
+                        storage.generateThumbnailIfNeeded(primaryFile, generated)
+                        generated.takeIf { it.exists() }?.absolutePath ?: primarySlide
+                    } else {
+                        primarySlide
+                    }
                     reelDao.insert(
                         ReelEntity(
                             id = taskId,
@@ -188,8 +197,8 @@ class DownloadWorker(
                             sourceUrl = url,
                             platform = extracted.platform,
                             title = extracted.title,
-                            localVideoPath = primaryPhoto,
-                            thumbPath = primaryPhoto,
+                            localVideoPath = primarySlide,
+                            thumbPath = thumbPath,
                             durationMs = 0L,
                             fileSizeBytes = totalBytes,
                             createdAt = System.currentTimeMillis(),
