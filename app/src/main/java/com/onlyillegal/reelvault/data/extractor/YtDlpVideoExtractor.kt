@@ -127,7 +127,11 @@ class YtDlpVideoExtractor(
                 logBuilder.appendLine("\n[Attempt ${idx + 1}/${attempts.size}] extraArgs=$extraArgs")
 
                 // NEVER pass master cookies.txt directly to yt-dlp (prevents session cookie corruption)
-                val tempCookieCopy = if (masterCookieSnapshot != null) {
+                val tempCookieCopy = if (UrlUtils.isRedditUrl(url)) {
+                    File(jobDir, "cookies_copy_${taskId}.txt").apply {
+                        writeText(RedditFallbackHelpers.ensureOver18InNetscapeCookies(masterCookieSnapshot))
+                    }
+                } else if (masterCookieSnapshot != null) {
                     File(jobDir, "cookies_copy_${taskId}.txt").apply { writeText(masterCookieSnapshot) }
                 } else {
                     null
@@ -223,11 +227,8 @@ class YtDlpVideoExtractor(
                 )
             )
             UrlUtils.isRedditUrl(url) -> listOf(
-                listOf(
-                    "--user-agent" to RedditFallbackHelpers.REDDIT_API_USER_AGENT,
-                    "--add-header" to "Cookie: over18=1"
-                ),
-                listOf("--user-agent" to RedditFallbackHelpers.REDDIT_API_USER_AGENT)
+                listOf("--user-agent" to browserUserAgent),
+                emptyList()
             )
             else -> listOf(emptyList())
         }
