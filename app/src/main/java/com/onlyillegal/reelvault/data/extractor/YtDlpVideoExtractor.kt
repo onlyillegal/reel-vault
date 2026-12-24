@@ -173,13 +173,13 @@ class YtDlpVideoExtractor(
             // 4. Platform-specific photo / gallery / carousel fallbacks (full original resolution)
             if (UrlUtils.isRedditUrl(url)) {
                 logBuilder.appendLine("\n[Fallback] Reddit JSON API (OkHttp + FFmpeg + WebView bridge)")
-                val redditCookieCopy = masterCookieSnapshot?.let {
-                    File(jobDir, "reddit_cookies_${taskId}.txt").apply { writeText(it) }
+                val redditCookieCopy = File(jobDir, "reddit_cookies_${taskId}.txt").apply {
+                    writeText(RedditFallbackHelpers.ensureOver18InNetscapeCookies(masterCookieSnapshot))
                 }
                 val redditMedia = try {
                     tryRedditJsonFallback(url, jobDir, taskId, redditCookieCopy, onProgress, logBuilder)
                 } finally {
-                    runCatching { redditCookieCopy?.delete() }
+                    runCatching { redditCookieCopy.delete() }
                 }
                 if (redditMedia != null) return@runCatching redditMedia
             }
@@ -223,8 +223,11 @@ class YtDlpVideoExtractor(
                 )
             )
             UrlUtils.isRedditUrl(url) -> listOf(
-                listOf("--user-agent" to browserUserAgent),
-                emptyList()
+                listOf(
+                    "--user-agent" to RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                    "--add-header" to "Cookie: over18=1"
+                ),
+                listOf("--user-agent" to RedditFallbackHelpers.REDDIT_API_USER_AGENT)
             )
             else -> listOf(emptyList())
         }
@@ -338,9 +341,10 @@ class YtDlpVideoExtractor(
         return runCatching {
             val cookiesText = cookiesFile?.takeIf { it.exists() && it.length() > 10L }
                 ?.let { runCatching { it.readText() }.getOrNull() }
-            val oldRedditCookieHeader = cookiesText?.let {
-                RedditFallbackHelpers.buildCookieHeader(it, RedditFallbackHelpers.OLD_REDDIT_HOST)
-            }
+            val oldRedditCookieHeader = RedditFallbackHelpers.buildRedditCookieHeader(
+                cookiesText,
+                RedditFallbackHelpers.OLD_REDDIT_HOST
+            )
             log("Input URL: $url")
             log("UA: ${RedditFallbackHelpers.REDDIT_API_USER_AGENT}")
             log("Cookies for ${RedditFallbackHelpers.OLD_REDDIT_HOST}: ${RedditFallbackHelpers.summarizeCookieHeader(oldRedditCookieHeader)}")
@@ -372,16 +376,16 @@ class YtDlpVideoExtractor(
                     .url(jsonUrl)
                     .header("User-Agent", RedditFallbackHelpers.REDDIT_API_USER_AGENT)
                     .header("Accept", "application/json")
-                if (!oldRedditCookieHeader.isNullOrBlank()) {
-                    requestBuilder.header("Cookie", oldRedditCookieHeader)
-                }
+                    .header("Cookie", oldRedditCookieHeader)
 
                 try {
                     httpClient.newCall(requestBuilder.build()).execute().use { resp ->
                         val code = resp.code
                         val contentType = resp.header("Content-Type")
                         val body = resp.body?.string().orEmpty()
-                        log("OkHttp GET ${resp.request.url} -> HTTP $code (Content-Type=${contentType ?: "n/a"}, ${body.length} chars)")
+                        val redirectedFrom = resp.priorResponse?.request?.url
+                        val redirectNote = if (redirectedFrom != null) " (redirected from $redirectedFrom)" else ""
+                        log("OkHttp GET ${resp.request.url}$redirectNote -> HTTP $code (Content-Type=${contentType ?: "n/a"}, ${body.length} chars)")
 
                         if (code in 200..299 && RedditFallbackHelpers.isRedditJsonPayload(body)) {
                             jsonBody = body
@@ -646,7 +650,11 @@ class YtDlpVideoExtractor(
         var current = startUrl
         repeat(8) { hop ->
             val host = runCatching { URI(current).host?.lowercase().orEmpty() }.getOrDefault("")
-            val cookieHeader = cookiesText?.let { RedditFallbackHelpers.buildCookieHeader(it, host) }
+            val cookieHeader = if (host.contains("reddit.com")) {
+                RedditFallbackHelpers.buildRedditCookieHeader(cookiesText, host)
+            } else {
+                cookiesText?.let { RedditFallbackHelpers.buildCookieHeader(it, host) }
+            }
             val req = Request.Builder()
                 .url(current)
                 .header("User-Agent", RedditFallbackHelpers.REDDIT_API_USER_AGENT)
@@ -658,7 +666,9 @@ class YtDlpVideoExtractor(
             val nextInfo = try {
                 noRedirectClient.newCall(req).execute().use { resp ->
                     val location = resp.header("Location")
-                    log("Share hop ${hop + 1}: HTTP ${resp.code} $current -> Location=${location ?: "none"}")
+                    val redirectedFrom = resp.priorResponse?.request?.url
+                    val redirectNote = if (redirectedFrom != null) " (redirected from $redirectedFrom)" else ""
+                    log("Share hop ${hop + 1}: HTTP ${resp.code} ${resp.request.url}$redirectNote -> Location=${location ?: "none"}")
                     when {
                         resp.code in 300..399 && !location.isNullOrBlank() -> {
                             val resolved = runCatching { URI(current).resolve(location).toString() }
@@ -985,9 +995,15 @@ class YtDlpVideoExtractor(
                         buildIgHeaders(authCookie, isJson = true).forEach { (k, v) -> header(k, v) }
                     }.build()
                     httpClient.newCall(req).execute().use { resp ->
+                        val finalUrl = resp.request.url.toString()
+                        val redirectedToLogin = finalUrl.contains("/accounts/login", ignoreCase = true)
                         val body = resp.body?.string()
+                        if (redirectedToLogin) {
+                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl (redirected to /accounts/login)")
+                            return@use false
+                        }
                         if (!resp.isSuccessful || body.isNullOrBlank() || !body.trimStart().startsWith("{")) {
-                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}")
+                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl, len=${body?.length ?: 0}")
                             return@use false
                         }
                         val root = JSONObject(body)
@@ -995,7 +1011,7 @@ class YtDlpVideoExtractor(
                             ?: root.optJSONObject("graphql")?.optJSONObject("shortcode_media")
                             ?: root.optJSONArray("items")?.optJSONObject(0)
                             ?: run {
-                                logBuilder.appendLine("IG $label had no media node")
+                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl)")
                                 return@use false
                             }
                         val parsed = parseInstagramMediaObject(media)
@@ -1003,10 +1019,10 @@ class YtDlpVideoExtractor(
                             slides.clear()
                             slides.addAll(parsed.first)
                             if (parsed.second.isNotBlank()) postTitle = parsed.second
-                            logBuilder.appendLine("IG $label parsed ${slides.size} slide(s) in exact order")
+                            logBuilder.appendLine("IG $label parsed ${slides.size} slide(s) in exact order (HTTP ${resp.code}, finalUrl=$finalUrl)")
                             return@use true
                         }
-                        logBuilder.appendLine("IG $label returned 0 slides")
+                        logBuilder.appendLine("IG $label returned 0 slides (HTTP ${resp.code}, finalUrl=$finalUrl)")
                         false
                     }
                 }.onFailure {
@@ -1057,11 +1073,24 @@ class YtDlpVideoExtractor(
                         }.build()
                         val html = runCatching {
                             httpClient.newCall(req).execute().use { resp ->
-                                if (resp.isSuccessful) resp.body?.string() else null
+                                val finalUrl = resp.request.url.toString()
+                                val redirectedToLogin = finalUrl.contains("/accounts/login", ignoreCase = true)
+                                if (redirectedToLogin) {
+                                    logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl (redirected to /accounts/login)")
+                                    return@use null
+                                }
+                                if (!resp.isSuccessful) {
+                                    logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl")
+                                    return@use null
+                                }
+                                val body = resp.body?.string()
+                                logBuilder.appendLine("IG HTML fetched ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl, len=${body?.length ?: 0}")
+                                body
                             }
+                        }.onFailure {
+                            logBuilder.appendLine("IG HTML error ($mode, $page): ${it.message}")
                         }.getOrNull() ?: continue
 
-                        logBuilder.appendLine("IG HTML fetched ($mode, $page): len=${html.length}")
                         val seenPaths = mutableSetOf<String>()
 
                         fun addSlideUnique(rawUrl: String, isVideo: Boolean) {
@@ -1127,9 +1156,11 @@ class YtDlpVideoExtractor(
                                 }
                             }
                             if (slides.isEmpty()) {
-                                val ogRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
-                                ogRegex.find(html)?.groupValues?.getOrNull(1)
-                                    ?.replace("&amp;", "&")
+                                val ogRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                                val ogReversedRegex = Regex("""<meta[^>]+content=["']([^"']+)["'][^>]+property=["']og:image["']""", RegexOption.IGNORE_CASE)
+                                val ogUrl = ogRegex.find(html)?.groupValues?.getOrNull(1)
+                                    ?: ogReversedRegex.find(html)?.groupValues?.getOrNull(1)
+                                ogUrl?.replace("&amp;", "&")
                                     ?.let { addSlideUnique(it, isVideo = false) }
                             }
                         }
@@ -1157,8 +1188,8 @@ class YtDlpVideoExtractor(
                 val ext = UrlUtils.inferExtensionFromUrl(slide.url, defaultExt)
                 val suffix = if (idx == 0) "" else "_$idx"
                 val outFile = File(jobDir, "${taskId}${suffix}.$ext")
-                val ok = okHttpDownloadInstagramSlide(slide.url, outFile, cookieHeader)
-                    || (cookieHeader != null && okHttpDownloadInstagramSlide(slide.url, outFile, null))
+                val ok = okHttpDownloadInstagramSlide(slide.url, outFile, cookieHeader, logBuilder)
+                    || (cookieHeader != null && okHttpDownloadInstagramSlide(slide.url, outFile, null, logBuilder))
                 if (ok) {
                     downloadedFiles.add(outFile)
                 } else {
@@ -1253,7 +1284,8 @@ class YtDlpVideoExtractor(
     private fun okHttpDownloadInstagramSlide(
         urlStr: String,
         outFile: File,
-        cookieHeader: String?
+        cookieHeader: String?,
+        logBuilder: StringBuilder
     ): Boolean {
         return runCatching {
             val req = Request.Builder()
@@ -1263,8 +1295,15 @@ class YtDlpVideoExtractor(
                 .apply { if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader) }
                 .build()
             httpClient.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) return@use false
-                val body = resp.body ?: return@use false
+                if (!resp.isSuccessful) {
+                    val mode = if (cookieHeader.isNullOrBlank()) "no-cookie" else "auth"
+                    logBuilder.appendLine("IG slide GET failed ($mode): HTTP ${resp.code}, url=${resp.request.url}")
+                    return@use false
+                }
+                val body = resp.body ?: run {
+                    logBuilder.appendLine("IG slide GET empty body: HTTP ${resp.code}, url=${resp.request.url}")
+                    return@use false
+                }
                 outFile.parentFile?.mkdirs()
                 body.byteStream().use { input ->
                     FileOutputStream(outFile).use { output ->
@@ -1272,12 +1311,15 @@ class YtDlpVideoExtractor(
                     }
                 }
                 if (outFile.length() < 512L) {
+                    logBuilder.appendLine("IG slide GET body too small (${outFile.length()} B): HTTP ${resp.code}")
                     outFile.delete()
                     false
                 } else {
                     true
                 }
             }
+        }.onFailure {
+            logBuilder.appendLine("IG slide GET error: ${it.javaClass.simpleName}: ${it.message}")
         }.getOrDefault(false)
     }
 

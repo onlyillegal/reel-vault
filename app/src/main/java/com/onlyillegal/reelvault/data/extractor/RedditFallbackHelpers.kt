@@ -141,6 +141,43 @@ object RedditFallbackHelpers {
     }
 
     /**
+     * Parses Netscape cookies for [targetHost] and always ensures `over18=1` is present
+     * so Reddit does not gate NSFW posts behind age interstitials.
+     */
+    fun buildRedditCookieHeader(cookiesText: String?, targetHost: String): String {
+        val byName = LinkedHashMap<String, String>()
+        if (!cookiesText.isNullOrBlank()) {
+            parseNetscapeCookiesForHost(cookiesText, targetHost).forEach { (k, v) ->
+                byName[k] = v
+            }
+        }
+        byName["over18"] = "1"
+        return byName.entries.joinToString("; ") { "${it.first}=${it.second}" }
+    }
+
+    /**
+     * Ensures a Netscape cookie file payload contains `.reddit.com ... over18 1`,
+     * creating a minimal Netscape header when [cookiesText] is blank.
+     */
+    fun ensureOver18InNetscapeCookies(cookiesText: String?): String {
+        val over18Line = ".reddit.com\tTRUE\t/\tFALSE\t0\tover18\t1"
+        val base = cookiesText?.trimEnd()
+        if (base.isNullOrBlank()) {
+            return "# Netscape HTTP Cookie File\n$over18Line\n"
+        }
+        val hasOver18 = base.lineSequence().any { rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@any false
+            val parts = trimmed.split('\t')
+            parts.size >= 7 &&
+                parts[0].trimStart('.').lowercase().let { it == "reddit.com" || it.endsWith(".reddit.com") } &&
+                parts[5].trim() == "over18" &&
+                parts[6].trim() == "1"
+        }
+        return if (hasOver18) "$base\n" else "$base\n$over18Line\n"
+    }
+
+    /**
      * Safe cookie summary for logs — never exposes raw cookie values.
      */
     fun summarizeCookieHeader(cookieHeader: String?): String {
@@ -185,8 +222,15 @@ object RedditFallbackHelpers {
     fun unescapeHtmlAndJson(raw: String): String =
         raw.replace("\\/", "/")
             .replace("\\u0026", "&")
+            .replace("\\u003d", "=")
+            .replace("\\u003D", "=")
             .replace("&amp;", "&")
             .replace("&lt;", "<")
             .replace("&gt;", ">")
             .replace("&quot;", "\"")
+            .replace("&#x3D;", "=")
+            .replace("&#x3d;", "=")
+            .replace("&#x2F;", "/")
+            .replace("&#x2f;", "/")
+            .replace("&#39;", "'")
 }

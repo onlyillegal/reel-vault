@@ -105,6 +105,19 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+fun circularVirtualPageCount(size: Int): Int =
+    if (size > 1) Int.MAX_VALUE else size.coerceAtLeast(1)
+
+fun circularRealIndex(virtualPage: Int, size: Int): Int =
+    if (size <= 0) 0 else Math.floorMod(virtualPage, size)
+
+fun circularStartPage(realIndex: Int, size: Int): Int {
+    if (size <= 1) return 0
+    val safeIndex = Math.floorMod(realIndex, size)
+    val center = Int.MAX_VALUE / 2
+    return center - Math.floorMod(center, size) + safeIndex
+}
+
 /**
  * Ultra-minimal zero-overlay vertical video player:
  * - Uncropped AspectRatioFrameLayout.RESIZE_MODE_FIT centered on pure #000000 AMOLED canvas
@@ -163,9 +176,11 @@ fun VaultFeedScreen(
         onNsfwExportConfirmChange(exportConfirmAction != null)
     }
 
+    val currentRealIndex = circularRealIndex(pagerState.currentPage, reels.size)
+
     // End-proximity prefetching: automatically load next page when within 3 items of the end
-    LaunchedEffect(pagerState.currentPage, reels.size) {
-        if (reels.isNotEmpty() && pagerState.currentPage >= reels.size - 3) {
+    LaunchedEffect(currentRealIndex, reels.size) {
+        if (reels.isNotEmpty() && currentRealIndex >= reels.size - 3) {
             onLoadMore()
         }
     }
@@ -180,17 +195,14 @@ fun VaultFeedScreen(
         }
     }
 
-    // Auto-scroll advances to next item when toggled ON; otherwise videos loop by default
+    // Auto-scroll advances infinitely when toggled ON; otherwise videos loop by default
     LaunchedEffect(endedSignal) {
-        if (endedSignal > 0L && autoNext && isActiveScreen && reels.isNotEmpty()) {
-            val next = pagerState.currentPage + 1
-            if (next < reels.size) {
-                pagerState.animateScrollToPage(next)
-            }
+        if (endedSignal > 0L && autoNext && isActiveScreen && reels.size > 1) {
+            pagerState.animateScrollToPage(pagerState.currentPage + 1)
         }
     }
 
-    val currentItem = reels.getOrNull(pagerState.currentPage)
+    val currentItem = reels.getOrNull(currentRealIndex)
     val isCurrentVideo = currentItem?.mediaType == MediaType.VIDEO
 
     LaunchedEffect(currentItem?.id, currentItem?.localVideoPath, isActiveScreen, isMuted, autoNext) {
@@ -254,9 +266,14 @@ fun VaultFeedScreen(
             beyondViewportPageCount = 1,
             userScrollEnabled = zoomScale <= 1.02f,
             modifier = Modifier.fillMaxSize(),
-            key = { index -> reels.getOrNull(index)?.id ?: "reel_$index" }
+            key = { page ->
+                val realIndex = circularRealIndex(page, reels.size)
+                val id = reels.getOrNull(realIndex)?.id ?: "reel_$realIndex"
+                "${id}_$page"
+            }
         ) { page ->
-            val item = reels.getOrNull(page) ?: return@VerticalPager
+            val realIndex = circularRealIndex(page, reels.size)
+            val item = reels.getOrNull(realIndex) ?: return@VerticalPager
             val isCurrent = page == pagerState.currentPage
 
             if (item.mediaType == MediaType.PHOTO) {

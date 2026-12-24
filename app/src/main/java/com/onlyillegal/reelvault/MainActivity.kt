@@ -65,6 +65,8 @@ import com.onlyillegal.reelvault.ui.screens.SettingsScreen
 import com.onlyillegal.reelvault.ui.screens.VaultFeedScreen
 import com.onlyillegal.reelvault.ui.screens.VaultGridScreen
 import com.onlyillegal.reelvault.ui.screens.WebViewCookieActivity
+import com.onlyillegal.reelvault.ui.screens.circularStartPage
+import com.onlyillegal.reelvault.ui.screens.circularVirtualPageCount
 import com.onlyillegal.reelvault.ui.theme.ReelVaultTheme
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import kotlinx.coroutines.delay
@@ -100,27 +102,10 @@ class MainActivity : FragmentActivity() {
                 val scope = rememberCoroutineScope()
                 val lifecycleOwner = LocalLifecycleOwner.current
 
-                val pageSize = 60
-                var sfwLoadedLimit by remember { mutableStateOf(pageSize) }
-                var nsfwLoadedLimit by remember { mutableStateOf(pageSize) }
-
-                val sfwAll by reelDao.observeByCategoryLimit(VaultCategory.SFW, sfwLoadedLimit).collectAsState(emptyList())
-                val nsfwAll by reelDao.observeByCategoryLimit(VaultCategory.NSFW, nsfwLoadedLimit).collectAsState(emptyList())
-                val sfwTotalCount by reelDao.observeCountByCategory(VaultCategory.SFW).collectAsState(0)
-                val nsfwTotalCount by reelDao.observeCountByCategory(VaultCategory.NSFW).collectAsState(0)
+                val sfwAll by reelDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
+                val nsfwAll by reelDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
                 val downloadTasks by taskDao.observeActiveAndFailed().collectAsState(emptyList())
                 val settings by prefs.settingsFlow.collectAsState(VaultSettings())
-
-                val loadMoreSfw: () -> Unit = {
-                    if (sfwLoadedLimit < sfwTotalCount) {
-                        sfwLoadedLimit += pageSize
-                    }
-                }
-                val loadMoreNsfw: () -> Unit = {
-                    if (nsfwLoadedLimit < nsfwTotalCount) {
-                        nsfwLoadedLimit += pageSize
-                    }
-                }
 
                 val sfwVideos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.VIDEO } }
                 val sfwPhotos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.PHOTO } }
@@ -174,30 +159,42 @@ class MainActivity : FragmentActivity() {
                 var isMuted by remember { mutableStateOf(settings.startMuted) }
                 var toastMessage by remember { mutableStateOf<String?>(null) }
 
-                // Independent pagers for unified All feeds and Videos-only feeds
-                val sfwAllPagerState = rememberPagerState(pageCount = { sfwAll.size.coerceAtLeast(1) })
-                val nsfwAllPagerState = rememberPagerState(pageCount = { nsfwAll.size.coerceAtLeast(1) })
-                val sfwPagerState = rememberPagerState(pageCount = { sfwVideos.size.coerceAtLeast(1) })
-                val nsfwPagerState = rememberPagerState(pageCount = { nsfwVideos.size.coerceAtLeast(1) })
+                // Independent circular pagers for unified All feeds and Videos-only feeds
+                val sfwAllPagerState = rememberPagerState(
+                    initialPage = circularStartPage(0, sfwAll.size),
+                    pageCount = { circularVirtualPageCount(sfwAll.size) }
+                )
+                val nsfwAllPagerState = rememberPagerState(
+                    initialPage = circularStartPage(0, nsfwAll.size),
+                    pageCount = { circularVirtualPageCount(nsfwAll.size) }
+                )
+                val sfwPagerState = rememberPagerState(
+                    initialPage = circularStartPage(0, sfwVideos.size),
+                    pageCount = { circularVirtualPageCount(sfwVideos.size) }
+                )
+                val nsfwPagerState = rememberPagerState(
+                    initialPage = circularStartPage(0, nsfwVideos.size),
+                    pageCount = { circularVirtualPageCount(nsfwVideos.size) }
+                )
 
                 LaunchedEffect(sfwAll.size) {
-                    if (sfwAll.isNotEmpty() && sfwAllPagerState.currentPage >= sfwAll.size) {
-                        sfwAllPagerState.scrollToPage(sfwAll.lastIndex)
+                    if (sfwAll.size <= 1 && sfwAllPagerState.currentPage != 0) {
+                        sfwAllPagerState.scrollToPage(0)
                     }
                 }
                 LaunchedEffect(nsfwAll.size) {
-                    if (nsfwAll.isNotEmpty() && nsfwAllPagerState.currentPage >= nsfwAll.size) {
-                        nsfwAllPagerState.scrollToPage(nsfwAll.lastIndex)
+                    if (nsfwAll.size <= 1 && nsfwAllPagerState.currentPage != 0) {
+                        nsfwAllPagerState.scrollToPage(0)
                     }
                 }
                 LaunchedEffect(sfwVideos.size) {
-                    if (sfwVideos.isNotEmpty() && sfwPagerState.currentPage >= sfwVideos.size) {
-                        sfwPagerState.scrollToPage(sfwVideos.lastIndex)
+                    if (sfwVideos.size <= 1 && sfwPagerState.currentPage != 0) {
+                        sfwPagerState.scrollToPage(0)
                     }
                 }
                 LaunchedEffect(nsfwVideos.size) {
-                    if (nsfwVideos.isNotEmpty() && nsfwPagerState.currentPage >= nsfwVideos.size) {
-                        nsfwPagerState.scrollToPage(nsfwVideos.lastIndex)
+                    if (nsfwVideos.size <= 1 && nsfwPagerState.currentPage != 0) {
+                        nsfwPagerState.scrollToPage(0)
                     }
                 }
 
@@ -469,12 +466,12 @@ class MainActivity : FragmentActivity() {
                                                     MediaFilter.ALL -> {
                                                         val idx = sfwAll.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                                         sfwViewMode = SectionViewMode.AllViewer(item.id)
-                                                        scope.launch { sfwAllPagerState.scrollToPage(idx) }
+                                                        scope.launch { sfwAllPagerState.scrollToPage(circularStartPage(idx, sfwAll.size)) }
                                                     }
                                                     MediaFilter.VIDEOS -> {
                                                         val idx = sfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                                         sfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                        scope.launch { sfwPagerState.scrollToPage(idx) }
+                                                        scope.launch { sfwPagerState.scrollToPage(circularStartPage(idx, sfwVideos.size)) }
                                                     }
                                                     MediaFilter.PHOTOS -> {
                                                         sfwViewMode = SectionViewMode.PhotoViewer(item.id)
@@ -484,7 +481,6 @@ class MainActivity : FragmentActivity() {
                                             onBatchSaveToGallery = ::batchSaveToGallery,
                                             onBatchMoveCategory = ::batchMoveCategory,
                                             onBatchDelete = ::batchDelete,
-                                            onLoadMore = loadMoreSfw,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -515,7 +511,6 @@ class MainActivity : FragmentActivity() {
                                                 }
                                             },
                                             onCopyLink = ::showToast,
-                                            onLoadMore = loadMoreSfw,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -546,7 +541,6 @@ class MainActivity : FragmentActivity() {
                                                 }
                                             },
                                             onCopyLink = ::showToast,
-                                            onLoadMore = loadMoreSfw,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -590,12 +584,12 @@ class MainActivity : FragmentActivity() {
                                                         MediaFilter.ALL -> {
                                                             val idx = nsfwAll.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                                             nsfwViewMode = SectionViewMode.AllViewer(item.id)
-                                                            scope.launch { nsfwAllPagerState.scrollToPage(idx) }
+                                                            scope.launch { nsfwAllPagerState.scrollToPage(circularStartPage(idx, nsfwAll.size)) }
                                                         }
                                                         MediaFilter.VIDEOS -> {
                                                             val idx = nsfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                                             nsfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                            scope.launch { nsfwPagerState.scrollToPage(idx) }
+                                                            scope.launch { nsfwPagerState.scrollToPage(circularStartPage(idx, nsfwVideos.size)) }
                                                         }
                                                         MediaFilter.PHOTOS -> {
                                                             nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
@@ -605,7 +599,6 @@ class MainActivity : FragmentActivity() {
                                                 onBatchSaveToGallery = ::batchSaveToGallery,
                                                 onBatchMoveCategory = ::batchMoveCategory,
                                                 onBatchDelete = ::batchDelete,
-                                                onLoadMore = loadMoreNsfw,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -636,7 +629,6 @@ class MainActivity : FragmentActivity() {
                                                     }
                                                 },
                                                 onCopyLink = ::showToast,
-                                                onLoadMore = loadMoreNsfw,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -667,7 +659,6 @@ class MainActivity : FragmentActivity() {
                                                     }
                                                 },
                                                 onCopyLink = ::showToast,
-                                                onLoadMore = loadMoreNsfw,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
