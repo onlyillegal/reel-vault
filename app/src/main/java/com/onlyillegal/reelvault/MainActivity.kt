@@ -73,6 +73,7 @@ import kotlinx.coroutines.launch
 
 private sealed interface SectionViewMode {
     data object Grid : SectionViewMode
+    data class AllViewer(val startId: String) : SectionViewMode
     data class VideoViewer(val startId: String) : SectionViewMode
     data class PhotoViewer(val startId: String) : SectionViewMode
 }
@@ -149,17 +150,29 @@ class MainActivity : FragmentActivity() {
 
                 // Settings & extractor status
                 var storageUsage by remember { mutableStateOf<StorageUsage?>(null) }
-                var hasCookies by remember { mutableStateOf(storage.hasCookies()) }
+                var hasCookies by remember { mutableStateOf(app.secureCookieStore.hasCookies()) }
                 var isUpdatingExtractor by remember { mutableStateOf(false) }
                 var extractorStatus by remember { mutableStateOf<String?>(null) }
 
                 var isMuted by remember { mutableStateOf(settings.startMuted) }
                 var toastMessage by remember { mutableStateOf<String?>(null) }
 
-                // Independent video pagers for SFW & NSFW
+                // Independent pagers for unified All feeds and Videos-only feeds
+                val sfwAllPagerState = rememberPagerState(pageCount = { sfwAll.size.coerceAtLeast(1) })
+                val nsfwAllPagerState = rememberPagerState(pageCount = { nsfwAll.size.coerceAtLeast(1) })
                 val sfwPagerState = rememberPagerState(pageCount = { sfwVideos.size.coerceAtLeast(1) })
                 val nsfwPagerState = rememberPagerState(pageCount = { nsfwVideos.size.coerceAtLeast(1) })
 
+                LaunchedEffect(sfwAll.size) {
+                    if (sfwAll.isNotEmpty() && sfwAllPagerState.currentPage >= sfwAll.size) {
+                        sfwAllPagerState.scrollToPage(sfwAll.lastIndex)
+                    }
+                }
+                LaunchedEffect(nsfwAll.size) {
+                    if (nsfwAll.isNotEmpty() && nsfwAllPagerState.currentPage >= nsfwAll.size) {
+                        nsfwAllPagerState.scrollToPage(nsfwAll.lastIndex)
+                    }
+                }
                 LaunchedEffect(sfwVideos.size) {
                     if (sfwVideos.isNotEmpty() && sfwPagerState.currentPage >= sfwVideos.size) {
                         sfwPagerState.scrollToPage(sfwVideos.lastIndex)
@@ -230,7 +243,7 @@ class MainActivity : FragmentActivity() {
                                 }
                             }
                             Lifecycle.Event.ON_RESUME -> {
-                                hasCookies = storage.hasCookies()
+                                hasCookies = app.secureCookieStore.hasCookies()
                             }
                             else -> Unit
                         }
@@ -249,7 +262,7 @@ class MainActivity : FragmentActivity() {
                 LaunchedEffect(activeTab) {
                     if (activeTab == VaultTab.SETTINGS) {
                         storageUsage = storage.calculateStorageUsage()
-                        hasCookies = storage.hasCookies()
+                        hasCookies = app.secureCookieStore.hasCookies()
                     }
                 }
 
@@ -381,9 +394,11 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Pause video playback whenever not inside an active VideoViewer
-                val inVideoViewer = (activeTab == VaultTab.SFW && sfwViewMode is SectionViewMode.VideoViewer) ||
-                    (activeTab == VaultTab.NSFW && isNsfwUnlocked && nsfwViewMode is SectionViewMode.VideoViewer)
+                // Pause video playback whenever not inside an active All/Video viewer
+                val inVideoViewer = (activeTab == VaultTab.SFW &&
+                    (sfwViewMode is SectionViewMode.AllViewer || sfwViewMode is SectionViewMode.VideoViewer)) ||
+                    (activeTab == VaultTab.NSFW && isNsfwUnlocked &&
+                        (nsfwViewMode is SectionViewMode.AllViewer || nsfwViewMode is SectionViewMode.VideoViewer))
                 LaunchedEffect(inVideoViewer) {
                     if (!inVideoViewer) pooledPlayer.pause()
                 }
@@ -433,12 +448,20 @@ class MainActivity : FragmentActivity() {
                                             onFilterChange = { sfwFilter = it },
                                             onOpenItem = { item ->
                                                 isFullscreen = false
-                                                if (item.mediaType == MediaType.VIDEO) {
-                                                    val idx = sfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                    sfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                    scope.launch { sfwPagerState.scrollToPage(idx) }
-                                                } else {
-                                                    sfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                when (sfwFilter) {
+                                                    MediaFilter.ALL -> {
+                                                        val idx = sfwAll.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                        sfwViewMode = SectionViewMode.AllViewer(item.id)
+                                                        scope.launch { sfwAllPagerState.scrollToPage(idx) }
+                                                    }
+                                                    MediaFilter.VIDEOS -> {
+                                                        val idx = sfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                        sfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                        scope.launch { sfwPagerState.scrollToPage(idx) }
+                                                    }
+                                                    MediaFilter.PHOTOS -> {
+                                                        sfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                    }
                                                 }
                                             },
                                             onBatchSaveToGallery = ::batchSaveToGallery,
@@ -448,18 +471,16 @@ class MainActivity : FragmentActivity() {
                                         )
                                     }
 
-                                    is SectionViewMode.VideoViewer -> {
+                                    is SectionViewMode.AllViewer -> {
                                         VaultFeedScreen(
                                             category = VaultCategory.SFW,
-                                            reels = sfwVideos,
-                                            pagerState = sfwPagerState,
+                                            reels = sfwAll,
+                                            pagerState = sfwAllPagerState,
                                             player = pooledPlayer,
                                             isMuted = isMuted,
                                             autoNext = settings.autoNext,
-                                            isFullscreen = isFullscreen,
                                             pinchToZoomEnabled = settings.pinchToZoomEnabled,
                                             isActiveScreen = true,
-                                            onToggleFullscreen = { isFullscreen = !isFullscreen },
                                             onToggleMute = {
                                                 isMuted = !isMuted
                                                 pooledPlayer.setMuted(isMuted)
@@ -475,6 +496,37 @@ class MainActivity : FragmentActivity() {
                                                     scope.launch { reelDao.markWatched(reel.id) }
                                                 }
                                             },
+                                            onCopyLink = ::showToast,
+                                            onNsfwExportConfirmChange = {}
+                                        )
+                                    }
+
+                                    is SectionViewMode.VideoViewer -> {
+                                        VaultFeedScreen(
+                                            category = VaultCategory.SFW,
+                                            reels = sfwVideos,
+                                            pagerState = sfwPagerState,
+                                            player = pooledPlayer,
+                                            isMuted = isMuted,
+                                            autoNext = settings.autoNext,
+                                            pinchToZoomEnabled = settings.pinchToZoomEnabled,
+                                            isActiveScreen = true,
+                                            onToggleMute = {
+                                                isMuted = !isMuted
+                                                pooledPlayer.setMuted(isMuted)
+                                            },
+                                            onToggleAutoNext = {
+                                                scope.launch { prefs.setAutoNext(!settings.autoNext) }
+                                            },
+                                            onSaveToGallery = ::saveItemToGallery,
+                                            onMoveCategory = ::moveItemCategory,
+                                            onDelete = ::deleteItem,
+                                            onMarkWatched = { reel ->
+                                                if (!reel.isWatched) {
+                                                    scope.launch { reelDao.markWatched(reel.id) }
+                                                }
+                                            },
+                                            onCopyLink = ::showToast,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -494,6 +546,7 @@ class MainActivity : FragmentActivity() {
                                             onSaveSlideToGallery = ::saveSinglePhotoSlide,
                                             onMoveCategory = ::moveItemCategory,
                                             onDelete = ::deleteItem,
+                                            onCopyLink = ::showToast,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -513,12 +566,20 @@ class MainActivity : FragmentActivity() {
                                                 onFilterChange = { nsfwFilter = it },
                                                 onOpenItem = { item ->
                                                     isFullscreen = false
-                                                    if (item.mediaType == MediaType.VIDEO) {
-                                                        val idx = nsfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                        nsfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                        scope.launch { nsfwPagerState.scrollToPage(idx) }
-                                                    } else {
-                                                        nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                    when (nsfwFilter) {
+                                                        MediaFilter.ALL -> {
+                                                            val idx = nsfwAll.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                            nsfwViewMode = SectionViewMode.AllViewer(item.id)
+                                                            scope.launch { nsfwAllPagerState.scrollToPage(idx) }
+                                                        }
+                                                        MediaFilter.VIDEOS -> {
+                                                            val idx = nsfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                            nsfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                            scope.launch { nsfwPagerState.scrollToPage(idx) }
+                                                        }
+                                                        MediaFilter.PHOTOS -> {
+                                                            nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                        }
                                                     }
                                                 },
                                                 onBatchSaveToGallery = ::batchSaveToGallery,
@@ -528,18 +589,16 @@ class MainActivity : FragmentActivity() {
                                             )
                                         }
 
-                                        is SectionViewMode.VideoViewer -> {
+                                        is SectionViewMode.AllViewer -> {
                                             VaultFeedScreen(
                                                 category = VaultCategory.NSFW,
-                                                reels = nsfwVideos,
-                                                pagerState = nsfwPagerState,
+                                                reels = nsfwAll,
+                                                pagerState = nsfwAllPagerState,
                                                 player = pooledPlayer,
                                                 isMuted = isMuted,
                                                 autoNext = settings.autoNext,
-                                                isFullscreen = isFullscreen,
                                                 pinchToZoomEnabled = settings.pinchToZoomEnabled,
                                                 isActiveScreen = true,
-                                                onToggleFullscreen = { isFullscreen = !isFullscreen },
                                                 onToggleMute = {
                                                     isMuted = !isMuted
                                                     pooledPlayer.setMuted(isMuted)
@@ -555,6 +614,37 @@ class MainActivity : FragmentActivity() {
                                                         scope.launch { reelDao.markWatched(reel.id) }
                                                     }
                                                 },
+                                                onCopyLink = ::showToast,
+                                                onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
+                                            )
+                                        }
+
+                                        is SectionViewMode.VideoViewer -> {
+                                            VaultFeedScreen(
+                                                category = VaultCategory.NSFW,
+                                                reels = nsfwVideos,
+                                                pagerState = nsfwPagerState,
+                                                player = pooledPlayer,
+                                                isMuted = isMuted,
+                                                autoNext = settings.autoNext,
+                                                pinchToZoomEnabled = settings.pinchToZoomEnabled,
+                                                isActiveScreen = true,
+                                                onToggleMute = {
+                                                    isMuted = !isMuted
+                                                    pooledPlayer.setMuted(isMuted)
+                                                },
+                                                onToggleAutoNext = {
+                                                    scope.launch { prefs.setAutoNext(!settings.autoNext) }
+                                                },
+                                                onSaveToGallery = ::saveItemToGallery,
+                                                onMoveCategory = ::moveItemCategory,
+                                                onDelete = ::deleteItem,
+                                                onMarkWatched = { reel ->
+                                                    if (!reel.isWatched) {
+                                                        scope.launch { reelDao.markWatched(reel.id) }
+                                                    }
+                                                },
+                                                onCopyLink = ::showToast,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -574,6 +664,7 @@ class MainActivity : FragmentActivity() {
                                                 onSaveSlideToGallery = ::saveSinglePhotoSlide,
                                                 onMoveCategory = ::moveItemCategory,
                                                 onDelete = ::deleteItem,
+                                                onCopyLink = ::showToast,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -630,11 +721,14 @@ class MainActivity : FragmentActivity() {
                                         startActivity(Intent(this@MainActivity, WebViewCookieActivity::class.java))
                                     },
                                     onImportRawCookies = { raw ->
-                                        storage.saveCookies(raw.trim() + "\n")
-                                        hasCookies = storage.hasCookies()
-                                        showToast("Cookies imported locally")
+                                        val content = raw.trim() + "\n"
+                                        app.secureCookieStore.saveCookies(content)
+                                        storage.saveCookies(content)
+                                        hasCookies = app.secureCookieStore.hasCookies()
+                                        showToast("Cookies saved securely")
                                     },
                                     onClearCookies = {
+                                        app.secureCookieStore.clearCookies()
                                         storage.clearCookies()
                                         hasCookies = false
                                         showToast("Cookies cleared")
@@ -688,7 +782,8 @@ class MainActivity : FragmentActivity() {
                                             if (activeTab == VaultTab.NSFW && isNsfwUnlocked) {
                                                 nsfwViewMode = SectionViewMode.Grid
                                             } else {
-                                                showNsfwConfirm = true
+                                                // Direct biometric unlock — no intermediate confirmation dialog
+                                                enterLockedAfterGate()
                                             }
                                         }
                                         VaultTab.SETTINGS -> activeTab = VaultTab.SETTINGS
@@ -720,15 +815,6 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
                         }
-                    }
-
-                    // Mandatory Confirmation Gate + Fingerprint/Credential Unlock for Locked Section
-                    if (showNsfwConfirm) {
-                        NsfwConfirmDialog(
-                            biometricRequired = settings.biometricEnabled,
-                            onCancel = { showNsfwConfirm = false },
-                            onConfirm = ::enterLockedAfterGate
-                        )
                     }
                 }
             }

@@ -1,9 +1,8 @@
 package com.onlyillegal.reelvault.ui.screens
 
-import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
+import android.graphics.BitmapFactory
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculatePan
@@ -20,21 +19,23 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.ArrowBack
-import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.MoreHoriz
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -47,8 +48,12 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import coil.compose.AsyncImage
@@ -57,9 +62,12 @@ import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
-import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
+import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 data class PhotoSlide(
     val entity: ReelEntity,
@@ -69,10 +77,11 @@ data class PhotoSlide(
 )
 
 /**
- * Uncropped horizontal swipe viewer for single photos and multi-photo carousels.
- * Strictly renders using ContentScale.Fit in exact original aspect ratio and full downloaded resolution,
- * with pinch-to-zoom, pan when zoomed, double-tap zoom reset, and Full-Screen toggle.
+ * Ultra-minimal uncropped horizontal swipe viewer for single photos and multi-photo carousels.
+ * Strictly renders using ContentScale.Fit on pure #000000 canvas with pinch-to-zoom and ONLY
+ * the bottom-right three-dot menu (matching the video player UI).
  */
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun PhotoViewerScreen(
     category: VaultCategory,
@@ -85,9 +94,12 @@ fun PhotoViewerScreen(
     onSaveSlideToGallery: (ReelEntity, String) -> Unit,
     onMoveCategory: (ReelEntity) -> Unit,
     onDelete: (ReelEntity) -> Unit,
+    onCopyLink: (String) -> Unit,
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
-    // Flatten single photos + multi-photo carousels into clean sequential slides
+    val config = LocalGlassConfig.current
+    val clipboard = LocalClipboardManager.current
+
     val slides = remember(photos) {
         buildList {
             photos.forEach { entity ->
@@ -109,6 +121,8 @@ fun PhotoViewerScreen(
     )
 
     var isZoomed by remember { mutableStateOf(false) }
+    var menuSlide by remember { mutableStateOf<PhotoSlide?>(null) }
+    var infoSlide by remember { mutableStateOf<PhotoSlide?>(null) }
     var deleteConfirmEntity by remember { mutableStateOf<ReelEntity?>(null) }
     var exportConfirmSlide by remember { mutableStateOf<PhotoSlide?>(null) }
 
@@ -147,169 +161,124 @@ fun PhotoViewerScreen(
             )
         }
 
-        // Top Bar: Back + Slide counter + Full-Screen toggle
-        AnimatedVisibility(
-            visible = !isFullscreen,
-            enter = fadeIn(),
-            exit = fadeOut(),
+        // Identical minimal chrome to video player: ONLY the three-dot menu remains
+        LiquidGlassIconButton(
+            onClick = { menuSlide = currentSlide },
+            size = 40.dp,
+            fillColor = VaultColors.GlassFillSubtle,
             modifier = Modifier
-                .align(Alignment.TopCenter)
-                .statusBarsPadding()
-                .fillMaxWidth()
-                .padding(horizontal = 14.dp, vertical = 12.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                LiquidGlassIconButton(
-                    onClick = onBack,
-                    size = 40.dp,
-                    fillColor = VaultColors.GlassFillSubtle
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.ArrowBack,
-                        contentDescription = "Back",
-                        tint = VaultColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-
-                if (currentSlide.totalSlidesInPost > 1) {
-                    LiquidGlassSurface(
-                        shape = RoundedCornerShape(16.dp),
-                        fillColor = VaultColors.GlassFillStrong
-                    ) {
-                        Text(
-                            text = "${currentSlide.slideIndexInPost} / ${currentSlide.totalSlidesInPost}",
-                            style = MaterialTheme.typography.labelMedium,
-                            color = VaultColors.TextPrimary,
-                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
-                        )
-                    }
-                }
-
-                LiquidGlassIconButton(
-                    onClick = onToggleFullscreen,
-                    size = 40.dp,
-                    fillColor = VaultColors.GlassFillSubtle
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Fullscreen,
-                        contentDescription = "Full Screen",
-                        tint = VaultColors.TextPrimary,
-                        modifier = Modifier.size(20.dp)
-                    )
-                }
-            }
-        }
-
-        // Compact Full-Screen restore chip when hidden
-        AnimatedVisibility(
-            visible = isFullscreen,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .statusBarsPadding()
-                .padding(top = 12.dp, end = 14.dp)
-        ) {
-            LiquidGlassIconButton(
-                onClick = onToggleFullscreen,
-                size = 38.dp,
-                fillColor = VaultColors.GlassFillSubtle
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.FullscreenExit,
-                    contentDescription = "Exit Full Screen",
-                    tint = VaultColors.TextPrimary,
-                    modifier = Modifier.size(19.dp)
-                )
-            }
-        }
-
-        // Bottom metadata & action rail (hidden in full screen)
-        AnimatedVisibility(
-            visible = !isFullscreen,
-            enter = fadeIn(),
-            exit = fadeOut(),
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
+                .align(Alignment.BottomEnd)
                 .navigationBarsPadding()
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .padding(bottom = 92.dp)
+                .padding(end = 14.dp, bottom = 102.dp)
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.SpaceBetween
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
-                    Text(
-                        text = if (category == VaultCategory.NSFW) "Private photo" else currentSlide.entity.title,
-                        style = MaterialTheme.typography.titleMedium,
-                        color = VaultColors.TextPrimary,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = "${currentSlide.entity.platform}  •  ${FormatUtils.formatBytes(File(currentSlide.filePath).length())}",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VaultColors.TextSecondary
-                    )
-                }
+            Icon(
+                imageVector = Icons.Rounded.MoreHoriz,
+                contentDescription = "Menu",
+                tint = VaultColors.TextPrimary,
+                modifier = Modifier.size(19.dp)
+            )
+        }
+    }
 
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                    LiquidGlassIconButton(
-                        onClick = {
-                            if (category == VaultCategory.NSFW) {
-                                exportConfirmSlide = currentSlide
-                            } else {
-                                onSaveSlideToGallery(currentSlide.entity, currentSlide.filePath)
-                            }
-                        },
-                        size = 44.dp,
-                        fillColor = VaultColors.GlassFillSubtle,
-                        borderColor = if (currentSlide.entity.savedToGallery) {
-                            VaultColors.SavedCheck.copy(alpha = 0.55f)
-                        } else null
-                    ) {
-                        Icon(
-                            imageVector = if (currentSlide.entity.savedToGallery) Icons.Rounded.Check
-                            else Icons.Rounded.Download,
-                            contentDescription = "Save to Gallery",
-                            tint = if (currentSlide.entity.savedToGallery) VaultColors.SavedCheck else VaultColors.TextPrimary,
-                            modifier = Modifier.size(21.dp)
-                        )
+    menuSlide?.let { slide ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { menuSlide = null },
+            sheetState = sheetState,
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.6f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                PhotoSheetItem(
+                    icon = Icons.Rounded.Info,
+                    label = "Info",
+                    onClick = {
+                        menuSlide = null
+                        infoSlide = slide
                     }
-                    LiquidGlassIconButton(
-                        onClick = { onMoveCategory(currentSlide.entity) },
-                        size = 44.dp,
-                        fillColor = VaultColors.GlassFillSubtle
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SwapHoriz,
-                            contentDescription = "Move Category",
-                            tint = VaultColors.TextPrimary,
-                            modifier = Modifier.size(21.dp)
-                        )
+                )
+                PhotoSheetItem(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = "Copy Link",
+                    onClick = {
+                        menuSlide = null
+                        clipboard.setText(AnnotatedString(slide.entity.sourceUrl))
+                        onCopyLink("Link copied")
                     }
-                    LiquidGlassIconButton(
-                        onClick = { deleteConfirmEntity = currentSlide.entity },
-                        size = 44.dp,
-                        fillColor = VaultColors.GlassFillSubtle
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.DeleteOutline,
-                            contentDescription = "Delete",
-                            tint = VaultColors.SubtleDanger,
-                            modifier = Modifier.size(21.dp)
-                        )
+                )
+                PhotoSheetItem(
+                    icon = Icons.Rounded.Download,
+                    label = "Save to Gallery",
+                    onClick = {
+                        menuSlide = null
+                        if (category == VaultCategory.NSFW) {
+                            exportConfirmSlide = slide
+                        } else {
+                            onSaveSlideToGallery(slide.entity, slide.filePath)
+                        }
                     }
-                }
+                )
+                PhotoSheetItem(
+                    icon = Icons.Rounded.SwapHoriz,
+                    label = if (category == VaultCategory.SFW) "Move to Locked" else "Move to Unlocked",
+                    onClick = {
+                        menuSlide = null
+                        onMoveCategory(slide.entity)
+                    }
+                )
+                HorizontalDivider(color = config.defaultBorderColor, modifier = Modifier.padding(vertical = 4.dp))
+                PhotoSheetItem(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = if (slide.entity.isCarousel) "Delete Carousel" else "Delete",
+                    tint = VaultColors.SubtleDanger,
+                    onClick = {
+                        menuSlide = null
+                        deleteConfirmEntity = slide.entity
+                    }
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+        }
+    }
+
+    infoSlide?.let { slide ->
+        val resolution = remember(slide.filePath) { readImageResolution(slide.filePath) }
+        val dateStr = remember(slide.entity.createdAt) {
+            SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.getDefault()).format(Date(slide.entity.createdAt))
+        }
+        val infoSheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { infoSlide = null },
+            sheetState = infoSheetState,
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.6f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (slide.totalSlidesInPost > 1) "Photo Info (${slide.slideIndexInPost}/${slide.totalSlidesInPost})" else "Photo Info",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = VaultColors.TextPrimary
+                )
+                PhotoInfoRow("Title", slide.entity.title.ifBlank { "Untitled" })
+                PhotoInfoRow("Source URL", slide.entity.sourceUrl)
+                PhotoInfoRow("File Size", FormatUtils.formatBytes(File(slide.filePath).length()))
+                PhotoInfoRow("Resolution", resolution)
+                PhotoInfoRow("Saved", dateStr)
+                Spacer(modifier = Modifier.height(12.dp))
             }
         }
     }
@@ -343,7 +312,7 @@ fun PhotoViewerScreen(
 }
 
 @Composable
-private fun ZoomablePhotoPage(
+internal fun ZoomablePhotoPage(
     filePath: String,
     pinchToZoomEnabled: Boolean,
     onZoomChanged: (Boolean) -> Unit,
@@ -427,4 +396,61 @@ private fun ZoomablePhotoPage(
             )
         }
     }
+}
+
+@Composable
+private fun PhotoSheetItem(
+    icon: ImageVector,
+    label: String,
+    tint: Color = VaultColors.TextPrimary,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(21.dp)
+        )
+        Spacer(modifier = Modifier.width(14.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = tint
+        )
+    }
+}
+
+@Composable
+private fun PhotoInfoRow(label: String, value: String) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = VaultColors.TextTertiary
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = VaultColors.TextPrimary,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+internal fun readImageResolution(path: String): String {
+    return runCatching {
+        val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(path, opts)
+        if (opts.outWidth > 0 && opts.outHeight > 0) "${opts.outWidth} × ${opts.outHeight}" else "Unknown"
+    }.getOrDefault("Unknown")
 }

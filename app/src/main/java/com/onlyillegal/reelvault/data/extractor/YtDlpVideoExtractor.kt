@@ -539,7 +539,7 @@ class YtDlpVideoExtractor(
                             galleryUrls.add(it)
                         }
                     }
-                } else if (postObj.optBoolean("is_gallery", false)) {
+                } else if (mediaMetadata.length() > 0) {
                     val keys = mediaMetadata.keys()
                     while (keys.hasNext()) {
                         val mediaId = keys.next()
@@ -985,42 +985,82 @@ class YtDlpVideoExtractor(
                 }
             }
 
-            // B. Try post HTML and /embed/captioned/ HTML parsing
+            // B. Try post HTML and /embed/captioned/ HTML parsing (authenticated first, then cookie-free fallback!)
             if (foundVideoUrl == null && imageUrls.isEmpty()) {
                 val pages = listOf(cleanUrl, "${cleanUrl}embed/captioned/")
-                for (page in pages) {
-                    val html = httpGetString(page, cookieHeader, browserUserAgent) ?: continue
-                    logBuilder.appendLine("IG HTML fetched ($page): len=${html.length}")
-                    val videoRegex = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""")
-                    videoRegex.find(html)?.groupValues?.getOrNull(1)?.unescapeJsonUrl()?.let {
-                        if (foundVideoUrl == null) foundVideoUrl = it
-                    }
-                    Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""").findAll(html).forEach { match ->
-                        val raw = match.groupValues[1].unescapeJsonUrl()
-                        if (raw.startsWith("http") && !raw.contains("profile_pic")) imageUrls.add(raw)
-                    }
-                    if (imageUrls.isEmpty()) {
-                        Regex(""""candidates"\s*:\s*\[\s*\{\s*"width"\s*:\s*\d+\s*,\s*"height"\s*:\s*\d+\s*,\s*"url"\s*:\s*"(https?:[^"]+)"""")
-                            .findAll(html).forEach { m ->
-                                val raw = m.groupValues[1].unescapeJsonUrl()
-                                if (raw.startsWith("http") && !raw.contains("s150x150") && !raw.contains("s320x320")) {
-                                    imageUrls.add(raw)
-                                }
-                            }
-                    }
-                    if (imageUrls.isEmpty()) {
-                        val ogRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
-                        ogRegex.find(html)?.groupValues?.getOrNull(1)
-                            ?.replace("&amp;", "&")
-                            ?.takeIf { it.startsWith("http") }
-                            ?.let { imageUrls.add(it) }
-                    }
+                val headerCandidates = buildList {
+                    if (!cookieHeader.isNullOrBlank()) add(cookieHeader)
+                    add(null) // Permanent cookie-free fallback if session cookies expire or are missing
+                }
+
+                for (authHeader in headerCandidates) {
                     if (foundVideoUrl != null || imageUrls.isNotEmpty()) break
+                    val mode = if (authHeader != null) "auth" else "cookie-free"
+                    for (page in pages) {
+                        val html = httpGetString(page, authHeader, browserUserAgent) ?: continue
+                        logBuilder.appendLine("IG HTML fetched ($mode, $page): len=${html.length}")
+
+                        val videoRegex = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""")
+                        videoRegex.find(html)?.groupValues?.getOrNull(1)?.unescapeJsonUrl()?.let {
+                            if (foundVideoUrl == null) foundVideoUrl = it
+                        }
+
+                        // Collect ALL unique full-resolution carousel slides (dedupe by CDN path)
+                        val seenPaths = imageUrls.mapNotNull { runCatching { URI(it).path }.getOrNull() }.toMutableSet()
+
+                        fun addUniqueSlide(rawCandidate: String) {
+                            val clean = rawCandidate.unescapeJsonUrl()
+                            if (!clean.startsWith("http")) return
+                            if (clean.contains("profile_pic") || clean.contains("s150x150") ||
+                                clean.contains("s240x240") || clean.contains("s320x320") ||
+                                clean.contains("static.cdninstagram.com")
+                            ) return
+                            val pathKey = runCatching { URI(clean).path }.getOrNull() ?: clean
+                            if (seenPaths.add(pathKey)) {
+                                imageUrls.add(clean)
+                            }
+                        }
+
+                        // 1. Parse edge_sidecar_to_children display_url entries in order
+                        Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""").findAll(html).forEach { m ->
+                            addUniqueSlide(m.groupValues[1])
+                        }
+                        // 2. Parse image_versions2 candidates (highest-res first entry per slide)
+                        if (imageUrls.isEmpty()) {
+                            Regex(""""candidates"\s*:\s*\[\s*\{\s*"width"\s*:\s*\d+\s*,\s*"height"\s*:\s*\d+\s*,\s*"url"\s*:\s*"(https?:[^"]+)"""")
+                                .findAll(html).forEach { m -> addUniqueSlide(m.groupValues[1]) }
+                        }
+                        // 3. Parse EmbeddedMediaImage srcset highest width (embed/captioned fallback)
+                        if (imageUrls.isEmpty()) {
+                            Regex("""class="EmbeddedMediaImage"[^>]+srcset="([^"]+)"""").findAll(html).forEach { m ->
+                                val best = m.groupValues[1]
+                                    .replace("&amp;", "&")
+                                    .split(",")
+                                    .mapNotNull { part ->
+                                        val tokens = part.trim().split(Regex("\\s+"))
+                                        val u = tokens.firstOrNull() ?: return@mapNotNull null
+                                        val w = tokens.getOrNull(1)?.removeSuffix("w")?.toIntOrNull() ?: 0
+                                        u to w
+                                    }
+                                    .maxByOrNull { it.second }
+                                    ?.first
+                                if (best != null) addUniqueSlide(best)
+                            }
+                        }
+                        // 4. Last-resort single og:image
+                        if (imageUrls.isEmpty()) {
+                            val ogRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
+                            ogRegex.find(html)?.groupValues?.getOrNull(1)
+                                ?.replace("&amp;", "&")
+                                ?.let(::addUniqueSlide)
+                        }
+                    }
                 }
             }
 
             if (!foundVideoUrl.isNullOrBlank()) {
                 val v = downloadDirectVideo(foundVideoUrl!!, jobDir, taskId, "Instagram", cookieHeader, onProgress)
+                    ?: downloadDirectVideo(foundVideoUrl!!, jobDir, taskId, "Instagram", null, onProgress)
                 if (v != null) {
                     logBuilder.appendLine("Instagram fallback video_url succeeded")
                     return v.copy(title = postTitle)
@@ -1028,19 +1068,21 @@ class YtDlpVideoExtractor(
             }
 
             if (imageUrls.isEmpty()) {
-                logBuilder.appendLine("Instagram fallback found no media URLs (login/cookies may be required).")
+                logBuilder.appendLine("Instagram fallback found no media URLs.")
                 return null
             }
 
             val downloaded = mutableListOf<File>()
-            imageUrls.take(25).forEachIndexed { idx, imgUrl ->
-                onProgress((idx + 1).toFloat() / imageUrls.size.coerceAtLeast(1), 0L, "Downloading photo")
+            val slideList = imageUrls.toList().take(30)
+            slideList.forEachIndexed { idx, imgUrl ->
+                onProgress((idx + 1).toFloat() / slideList.size.coerceAtLeast(1), 0L, "Downloading photo ${idx + 1}/${slideList.size}")
                 val f = downloadDirectImage(imgUrl, jobDir, taskId, idx, cookieHeader)
+                    ?: downloadDirectImage(imgUrl, jobDir, taskId, idx, null)
                 if (f != null) downloaded.add(f)
             }
 
             if (downloaded.isNotEmpty()) {
-                logBuilder.appendLine("Instagram fallback downloaded ${downloaded.size} full-res image(s)")
+                logBuilder.appendLine("Instagram fallback downloaded ${downloaded.size}/${slideList.size} full-res slide(s)")
                 ExtractedMedia(
                     mediaType = MediaType.PHOTO,
                     mediaFiles = downloaded,
@@ -1225,11 +1267,10 @@ class YtDlpVideoExtractor(
             msg.contains("Your yt-dlp version", true) || msg.contains("older than", true) ->
                 "yt-dlp outdated — tap Update Extractor (Nightly) in Settings"
             msg.contains("unable to access the Reddit API", true) || msg.contains("blocked by network security", true) ->
-                if (hasCookies) "Reddit blocked API/IP — check log & re-login in Settings"
-                else "Reddit blocked API/IP — sign in via Session Login in Settings"
+                "Reddit blocked this request — tap Retry or inspect log"
             msg.contains("login", true) || msg.contains("cookies", true) || msg.contains("Sign in", true) ->
-                if (hasCookies) "$platform rejected session cookies — re-login in Settings"
-                else "$platform requires login — import cookies in Settings"
+                if (hasCookies) "$platform requires private access (fallback exhausted)"
+                else "$platform post unavailable without session (fallback exhausted)"
             msg.contains("429", true) || msg.contains("rate", true) ->
                 "$platform rate-limited request — try again shortly"
             else -> raw?.lineSequence()?.firstOrNull { it.isNotBlank() }?.take(120)

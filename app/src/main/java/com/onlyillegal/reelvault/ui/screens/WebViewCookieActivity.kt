@@ -242,7 +242,9 @@ class WebViewCookieActivity : ComponentActivity() {
 
         if (cookieCount > 0) {
             val app = application as ReelVaultApp
-            app.storageManager.saveCookies(lines.joinToString("\n") + "\n")
+            val content = lines.joinToString("\n") + "\n"
+            app.secureCookieStore.saveCookies(content)
+            app.storageManager.saveCookies(content)
         }
         return cookieCount
     }

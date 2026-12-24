@@ -70,61 +70,65 @@ class DownloadWorker(
         var lastDbUpdate = 0L
         var lastNotifUpdate = 0L
 
-        val cookies = if (settings.cookiesEnabled && storage.hasCookies()) {
-            storage.cookiesFile
+        val tempCookieFile = if (settings.cookiesEnabled && app.secureCookieStore.hasCookies()) {
+            app.secureCookieStore.writeTempCookieCopy(storage.tempDir, taskId)
         } else {
             null
         }
 
-        val result = extractor.download(
-            url = url,
-            taskId = taskId,
-            tempDir = storage.tempDir,
-            cookiesFile = cookies,
-            onProgress = { progress, eta, statusLine ->
-                val now = System.currentTimeMillis()
-                val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
-                    statusLine.contains("Merging", ignoreCase = true) ||
-                    statusLine.contains("ffmpeg", ignoreCase = true) ||
-                    statusLine.contains("Muxing", ignoreCase = true)
-                val isExtracting = progress <= 0f && !isMuxing
-                val pct = (progress * 100).toInt().coerceIn(0, 100)
+        val result = try {
+            extractor.download(
+                url = url,
+                taskId = taskId,
+                tempDir = storage.tempDir,
+                cookiesFile = tempCookieFile,
+                onProgress = { progress, eta, statusLine ->
+                    val now = System.currentTimeMillis()
+                    val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
+                        statusLine.contains("Merging", ignoreCase = true) ||
+                        statusLine.contains("ffmpeg", ignoreCase = true) ||
+                        statusLine.contains("Muxing", ignoreCase = true)
+                    val isExtracting = progress <= 0f && !isMuxing
+                    val pct = (progress * 100).toInt().coerceIn(0, 100)
 
-                if (now - lastDbUpdate > 280L || progress >= 0.99f || isMuxing) {
-                    lastDbUpdate = now
-                    app.backgroundScopeLaunch {
-                        taskDao.updateProgress(
-                            id = taskId,
-                            status = if (progress > 0f) DownloadStatus.DOWNLOADING else DownloadStatus.EXTRACTING,
-                            progress = progress,
-                            etaSeconds = eta,
-                            title = if (isPrivate) "Private item" else "",
-                            errorMessage = null,
-                            errorLog = null
+                    if (now - lastDbUpdate > 280L || progress >= 0.99f || isMuxing) {
+                        lastDbUpdate = now
+                        app.backgroundScopeLaunch {
+                            taskDao.updateProgress(
+                                id = taskId,
+                                status = if (progress > 0f) DownloadStatus.DOWNLOADING else DownloadStatus.EXTRACTING,
+                                progress = progress,
+                                etaSeconds = eta,
+                                title = if (isPrivate) "Private item" else "",
+                                errorMessage = null,
+                                errorLog = null
+                            )
+                        }
+                    }
+
+                    if (now - lastNotifUpdate > 550L || isMuxing || pct == 100) {
+                        lastNotifUpdate = now
+                        val text = when {
+                            isMuxing -> if (isPrivate) "Processing..." else "Muxing video & audio..."
+                            isExtracting -> "Preparing..."
+                            eta > 0L -> "$pct% • ${eta}s left"
+                            else -> "$pct%"
+                        }
+                        postNotificationSafe(
+                            notifId = progressNotifId,
+                            notification = buildProgressNotification(
+                                title = activeTitle,
+                                contentText = text,
+                                progress = pct,
+                                indeterminate = isMuxing || isExtracting
+                            )
                         )
                     }
                 }
-
-                if (now - lastNotifUpdate > 550L || isMuxing || pct == 100) {
-                    lastNotifUpdate = now
-                    val text = when {
-                        isMuxing -> if (isPrivate) "Processing..." else "Muxing video & audio..."
-                        isExtracting -> "Preparing..."
-                        eta > 0L -> "$pct% • ${eta}s left"
-                        else -> "$pct%"
-                    }
-                    postNotificationSafe(
-                        notifId = progressNotifId,
-                        notification = buildProgressNotification(
-                            title = activeTitle,
-                            contentText = text,
-                            progress = pct,
-                            indeterminate = isMuxing || isExtracting
-                        )
-                    )
-                }
-            }
-        )
+            )
+        } finally {
+            runCatching { tempCookieFile?.delete() }
+        }
 
         return result.fold(
             onSuccess = { extracted ->

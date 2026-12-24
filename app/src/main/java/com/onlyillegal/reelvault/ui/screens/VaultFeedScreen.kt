@@ -27,15 +27,19 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.PagerState
 import androidx.compose.foundation.pager.VerticalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
-import androidx.compose.material.icons.rounded.Fullscreen
-import androidx.compose.material.icons.rounded.FullscreenExit
+import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -62,6 +66,7 @@ import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,8 +74,12 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -79,15 +88,18 @@ import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
 import coil.compose.AsyncImage
+import com.onlyillegal.reelvault.data.db.MediaType
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
+import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -112,24 +124,27 @@ fun VaultFeedScreen(
     player: PooledReelPlayer,
     isMuted: Boolean,
     autoNext: Boolean,
-    isFullscreen: Boolean,
     pinchToZoomEnabled: Boolean,
     isActiveScreen: Boolean,
-    onToggleFullscreen: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleAutoNext: () -> Unit,
     onSaveToGallery: (ReelEntity) -> Unit,
     onMoveCategory: (ReelEntity) -> Unit,
     onDelete: (ReelEntity) -> Unit,
     onMarkWatched: (ReelEntity) -> Unit,
+    onCopyLink: (String) -> Unit,
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
     val config = LocalGlassConfig.current
+    val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
 
     val firstFrameRendered by player.firstFrameRendered.collectAsState()
     val endedSignal by player.endedSignal.collectAsState()
 
     var isPaused by remember { mutableStateOf(false) }
+    var isSpeed2x by remember { mutableStateOf(false) }
     var zoomScale by remember { mutableFloatStateOf(1f) }
     var zoomOffset by remember { mutableStateOf(Offset.Zero) }
 
@@ -151,9 +166,13 @@ fun VaultFeedScreen(
         zoomScale = 1f
         zoomOffset = Offset.Zero
         isPaused = false
+        if (isSpeed2x) {
+            isSpeed2x = false
+            player.setSpeed(1.0f)
+        }
     }
 
-    // Auto-scroll advances to next video when toggled ON; otherwise videos loop by default
+    // Auto-scroll advances to next item when toggled ON; otherwise videos loop by default
     LaunchedEffect(endedSignal) {
         if (endedSignal > 0L && autoNext && isActiveScreen && reels.isNotEmpty()) {
             val next = pagerState.currentPage + 1
@@ -163,27 +182,29 @@ fun VaultFeedScreen(
         }
     }
 
-    val currentReel = reels.getOrNull(pagerState.currentPage)
-    LaunchedEffect(currentReel?.id, currentReel?.localVideoPath, isActiveScreen, isMuted, autoNext) {
-        if (isActiveScreen && currentReel != null) {
+    val currentItem = reels.getOrNull(pagerState.currentPage)
+    val isCurrentVideo = currentItem?.mediaType == MediaType.VIDEO
+
+    LaunchedEffect(currentItem?.id, currentItem?.localVideoPath, isActiveScreen, isMuted, autoNext) {
+        if (isActiveScreen && currentItem != null && currentItem.mediaType == MediaType.VIDEO) {
             isPaused = false
             player.playLocalFile(
-                path = currentReel.localVideoPath,
+                path = currentItem.localVideoPath,
                 loop = !autoNext,
                 muted = isMuted
             )
-            onMarkWatched(currentReel)
+            onMarkWatched(currentItem)
         } else {
             player.pause()
         }
     }
 
-    LaunchedEffect(currentReel?.id, isActiveScreen) {
-        while (isActiveScreen && currentReel != null) {
+    LaunchedEffect(currentItem?.id, isActiveScreen, isCurrentVideo) {
+        while (isActiveScreen && currentItem != null && isCurrentVideo) {
             if (!isScrubbing) {
                 positionMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val d = player.exoPlayer.duration
-                durationMs = if (d > 0L) d else currentReel.durationMs
+                durationMs = if (d > 0L) d else currentItem.durationMs
             }
             delay(100L)
         }
@@ -225,185 +246,267 @@ fun VaultFeedScreen(
             modifier = Modifier.fillMaxSize(),
             key = { index -> reels.getOrNull(index)?.id ?: "reel_$index" }
         ) { page ->
-            val reel = reels.getOrNull(page) ?: return@VerticalPager
+            val item = reels.getOrNull(page) ?: return@VerticalPager
             val isCurrent = page == pagerState.currentPage
 
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(VaultColors.PitchBlack),
-                contentAlignment = Alignment.Center
-            ) {
-                if (isCurrent) {
-                    AndroidView(
-                        factory = { ctx ->
-                            PlayerView(ctx).apply {
-                                useController = false
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                                setShutterBackgroundColor(android.graphics.Color.BLACK)
-                                layoutParams = FrameLayout.LayoutParams(
-                                    ViewGroup.LayoutParams.MATCH_PARENT,
-                                    ViewGroup.LayoutParams.MATCH_PARENT
-                                )
-                                this.player = player.exoPlayer
-                            }
+            if (item.mediaType == MediaType.PHOTO) {
+                // Static photo or multi-image carousel inside the unified vertical feed
+                val slidePaths = remember(item.id, item.carouselPaths, item.localVideoPath) {
+                    item.allMediaPaths()
+                }
+                if (slidePaths.size > 1) {
+                    val carouselState = rememberPagerState(pageCount = { slidePaths.size })
+                    HorizontalPager(
+                        state = carouselState,
+                        userScrollEnabled = zoomScale <= 1.02f,
+                        modifier = Modifier.fillMaxSize(),
+                        key = { sIdx -> "${item.id}_slide_$sIdx" }
+                    ) { sIdx ->
+                        ZoomablePhotoPage(
+                            filePath = slidePaths[sIdx],
+                            pinchToZoomEnabled = pinchToZoomEnabled,
+                            onZoomChanged = { zoomed ->
+                                if (isCurrent && sIdx == carouselState.currentPage) {
+                                    zoomScale = if (zoomed) 2f else 1f
+                                }
+                            },
+                            onSingleTap = {}
+                        )
+                    }
+                } else {
+                    ZoomablePhotoPage(
+                        filePath = slidePaths.firstOrNull() ?: item.localVideoPath,
+                        pinchToZoomEnabled = pinchToZoomEnabled,
+                        onZoomChanged = { zoomed ->
+                            if (isCurrent) zoomScale = if (zoomed) 2f else 1f
                         },
-                        update = { view ->
-                            view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
-                            if (view.player !== player.exoPlayer) {
-                                view.player = player.exoPlayer
-                            }
-                        },
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                scaleX = zoomScale
-                                scaleY = zoomScale
-                                translationX = zoomOffset.x
-                                translationY = zoomOffset.y
-                            }
+                        onSingleTap = {}
                     )
                 }
-
-                // Cached thumbnail shown strictly uncropped until first frame renders
-                val showThumb = !isCurrent || !firstFrameRendered
-                if (showThumb && reel.thumbPath.isNotEmpty() && File(reel.thumbPath).exists()) {
-                    AsyncImage(
-                        model = File(reel.thumbPath),
-                        contentDescription = null,
-                        contentScale = ContentScale.Fit,
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .graphicsLayer {
-                                if (isCurrent) {
+            } else {
+                // Uncropped video page
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(VaultColors.PitchBlack),
+                    contentAlignment = Alignment.Center
+                ) {
+                    if (isCurrent) {
+                        AndroidView(
+                            factory = { ctx ->
+                                PlayerView(ctx).apply {
+                                    useController = false
+                                    resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                    setShutterBackgroundColor(android.graphics.Color.BLACK)
+                                    layoutParams = FrameLayout.LayoutParams(
+                                        ViewGroup.LayoutParams.MATCH_PARENT,
+                                        ViewGroup.LayoutParams.MATCH_PARENT
+                                    )
+                                    this.player = player.exoPlayer
+                                }
+                            },
+                            update = { view ->
+                                view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                if (view.player !== player.exoPlayer) {
+                                    view.player = player.exoPlayer
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
                                     scaleX = zoomScale
                                     scaleY = zoomScale
                                     translationX = zoomOffset.x
                                     translationY = zoomOffset.y
                                 }
+                        )
+                    }
+
+                    val showThumb = !isCurrent || !firstFrameRendered
+                    if (showThumb && item.thumbPath.isNotEmpty() && File(item.thumbPath).exists()) {
+                        AsyncImage(
+                            model = File(item.thumbPath),
+                            contentDescription = null,
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    if (isCurrent) {
+                                        scaleX = zoomScale
+                                        scaleY = zoomScale
+                                        translationX = zoomOffset.x
+                                        translationY = zoomOffset.y
+                                    }
+                                }
+                        )
+                    }
+
+                    // Center / left gesture zone: tap toggles Play/Pause directly (ZERO center overlay!)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterStart)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.72f)
+                            .pointerInput(item.id, pinchToZoomEnabled) {
+                                detectTapGestures(
+                                    onTap = {
+                                        val nowPlaying = player.togglePlayPause()
+                                        isPaused = !nowPlaying
+                                    },
+                                    onDoubleTap = {
+                                        if (zoomScale > 1.05f) {
+                                            zoomScale = 1f
+                                            zoomOffset = Offset.Zero
+                                        }
+                                    }
+                                )
+                            }
+                            .then(
+                                if (pinchToZoomEnabled) {
+                                    Modifier.pointerInput(item.id) {
+                                        awaitEachGesture {
+                                            awaitFirstDown(requireUnconsumed = false)
+                                            do {
+                                                val event = awaitPointerEvent()
+                                                val zoomChange = event.calculateZoom()
+                                                val panChange = event.calculatePan()
+                                                val pointerCount = event.changes.count { it.pressed }
+                                                if (pointerCount >= 2 || zoomScale > 1.02f) {
+                                                    val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
+                                                    val maxX = (size.width * (newScale - 1f)) / 2f
+                                                    val maxY = (size.height * (newScale - 1f)) / 2f
+                                                    zoomScale = newScale
+                                                    zoomOffset = if (newScale <= 1.01f) {
+                                                        Offset.Zero
+                                                    } else {
+                                                        Offset(
+                                                            x = (zoomOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                            y = (zoomOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                                        )
+                                                    }
+                                                    event.changes.forEach { it.consume() }
+                                                }
+                                            } while (event.changes.any { it.pressed })
+                                        }
+                                    }
+                                } else Modifier
+                            )
+                    )
+
+                    // Right-edge press-and-hold zone for 2x playback speed (NEVER triggers pause on tap!)
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.28f)
+                            .pointerInput(item.id) {
+                                detectTapGestures(
+                                    onPress = {
+                                        val speedJob = scope.launch {
+                                            delay(180L)
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            isSpeed2x = true
+                                            player.setSpeed(2.0f)
+                                        }
+                                        tryAwaitRelease()
+                                        speedJob.cancel()
+                                        if (isSpeed2x) {
+                                            isSpeed2x = false
+                                            player.setSpeed(1.0f)
+                                        }
+                                    }
+                                )
                             }
                     )
                 }
-
-                // Clean gesture surface: single tap toggles Play/Pause directly (ZERO center overlay!)
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .pointerInput(reel.id, pinchToZoomEnabled) {
-                            detectTapGestures(
-                                onTap = {
-                                    val nowPlaying = player.togglePlayPause()
-                                    isPaused = !nowPlaying
-                                },
-                                onDoubleTap = {
-                                    if (zoomScale > 1.05f) {
-                                        zoomScale = 1f
-                                        zoomOffset = Offset.Zero
-                                    }
-                                }
-                            )
-                        }
-                        .then(
-                            if (pinchToZoomEnabled) {
-                                Modifier.pointerInput(reel.id) {
-                                    awaitEachGesture {
-                                        awaitFirstDown(requireUnconsumed = false)
-                                        do {
-                                            val event = awaitPointerEvent()
-                                            val zoomChange = event.calculateZoom()
-                                            val panChange = event.calculatePan()
-                                            val pointerCount = event.changes.count { it.pressed }
-                                            if (pointerCount >= 2 || zoomScale > 1.02f) {
-                                                val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
-                                                val maxX = (size.width * (newScale - 1f)) / 2f
-                                                val maxY = (size.height * (newScale - 1f)) / 2f
-                                                zoomScale = newScale
-                                                zoomOffset = if (newScale <= 1.01f) {
-                                                    Offset.Zero
-                                                } else {
-                                                    Offset(
-                                                        x = (zoomOffset.x + panChange.x).coerceIn(-maxX, maxX),
-                                                        y = (zoomOffset.y + panChange.y).coerceIn(-maxY, maxY)
-                                                    )
-                                                }
-                                                event.changes.forEach { it.consume() }
-                                            }
-                                        } while (event.changes.any { it.pressed })
-                                    }
-                                }
-                            } else Modifier
-                        )
-                )
             }
         }
 
-        // Bottom-right cluster: auto-hiding Play icon (ONLY visible while paused)
-        // + strictly 3 small Liquid Glass buttons: Mute/Unmute, Full-Screen Toggle, Three-Dot Menu
-        val activeReel = reels.getOrNull(pagerState.currentPage)
-        if (activeReel != null) {
+        // Discreet 2x speed pill only while holding the right edge on a video
+        AnimatedVisibility(
+            visible = isSpeed2x && isCurrentVideo,
+            enter = fadeIn(),
+            exit = fadeOut(),
+            modifier = Modifier
+                .align(Alignment.TopCenter)
+                .statusBarsPadding()
+                .padding(top = 14.dp)
+        ) {
+            LiquidGlassSurface(
+                shape = RoundedCornerShape(16.dp),
+                fillColor = VaultColors.GlassFillStrong
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.FastForward,
+                        contentDescription = null,
+                        tint = VaultColors.TextPrimary,
+                        modifier = Modifier.size(15.dp)
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = "2×",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VaultColors.TextPrimary
+                    )
+                }
+            }
+        }
+
+        // Bottom-right cluster:
+        // - For videos: auto-hiding Play icon (only while paused) + Mute/Unmute + Three-Dot Menu (...)
+        // - For photos in unified "All" feed: ONLY Three-Dot Menu (...)
+        if (currentItem != null) {
             Column(
                 modifier = Modifier
                     .align(Alignment.BottomEnd)
                     .navigationBarsPadding()
-                    .padding(end = 14.dp, bottom = if (isFullscreen) 32.dp else 102.dp),
+                    .padding(end = 14.dp, bottom = 102.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                // Small Play icon — visible ONLY when paused, fades out automatically on resume
-                AnimatedVisibility(
-                    visible = isPaused,
-                    enter = fadeIn(),
-                    exit = fadeOut()
-                ) {
+                if (isCurrentVideo) {
+                    AnimatedVisibility(
+                        visible = isPaused,
+                        enter = fadeIn(),
+                        exit = fadeOut()
+                    ) {
+                        LiquidGlassIconButton(
+                            onClick = {
+                                player.resume()
+                                isPaused = false
+                            },
+                            size = 40.dp,
+                            fillColor = VaultColors.GlassFillStrong
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Resume",
+                                tint = VaultColors.TextPrimary,
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+
                     LiquidGlassIconButton(
-                        onClick = {
-                            player.resume()
-                            isPaused = false
-                        },
+                        onClick = onToggleMute,
                         size = 40.dp,
-                        fillColor = VaultColors.GlassFillStrong
+                        fillColor = VaultColors.GlassFillSubtle
                     ) {
                         Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Resume",
+                            imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
+                            contentDescription = if (isMuted) "Unmute" else "Mute",
                             tint = VaultColors.TextPrimary,
-                            modifier = Modifier.size(20.dp)
+                            modifier = Modifier.size(19.dp)
                         )
                     }
                 }
 
-                // 1. Mute / Unmute
                 LiquidGlassIconButton(
-                    onClick = onToggleMute,
-                    size = 40.dp,
-                    fillColor = VaultColors.GlassFillSubtle
-                ) {
-                    Icon(
-                        imageVector = if (isMuted) Icons.Rounded.VolumeOff else Icons.Rounded.VolumeUp,
-                        contentDescription = if (isMuted) "Unmute" else "Mute",
-                        tint = VaultColors.TextPrimary,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-
-                // 2. Full-Screen Toggle (hides / restores floating bottom dock)
-                LiquidGlassIconButton(
-                    onClick = onToggleFullscreen,
-                    size = 40.dp,
-                    fillColor = VaultColors.GlassFillSubtle
-                ) {
-                    Icon(
-                        imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit
-                        else Icons.Rounded.Fullscreen,
-                        contentDescription = if (isFullscreen) "Exit Full Screen" else "Full Screen",
-                        tint = VaultColors.TextPrimary,
-                        modifier = Modifier.size(19.dp)
-                    )
-                }
-
-                // 3. Three-Dot Menu (...)
-                LiquidGlassIconButton(
-                    onClick = { menuReel = activeReel },
+                    onClick = { menuReel = currentItem },
                     size = 40.dp,
                     fillColor = VaultColors.GlassFillSubtle
                 ) {
@@ -417,73 +520,76 @@ fun VaultFeedScreen(
             }
         }
 
-        // Minimal thin draggable seekbar along bottom edge (ZERO timestamps)
-        val activeFraction = if (isScrubbing) {
-            scrubFraction
-        } else if (durationMs > 0L) {
-            (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-        } else {
-            0f
-        }
+        // Minimal thin draggable seekbar strictly for videos (ZERO timestamps; hidden on photos)
+        if (isCurrentVideo) {
+            val activeFraction = if (isScrubbing) {
+                scrubFraction
+            } else if (durationMs > 0L) {
+                (positionMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+            } else {
+                0f
+            }
 
-        Box(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .navigationBarsPadding()
-                .padding(horizontal = 14.dp)
-                .padding(bottom = if (isFullscreen) 10.dp else 78.dp)
-                .fillMaxWidth()
-                .height(20.dp)
-                .pointerInput(durationMs) {
-                    detectTapGestures { offset ->
-                        if (durationMs > 0L) {
-                            val f = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            val target = (f * durationMs).toLong()
-                            player.seekTo(target)
-                            positionMs = target
-                        }
-                    }
-                }
-                .pointerInput(durationMs) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            isScrubbing = true
-                            scrubFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        },
-                        onDragEnd = {
+            Box(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .navigationBarsPadding()
+                    .padding(horizontal = 14.dp)
+                    .padding(bottom = 78.dp)
+                    .fillMaxWidth()
+                    .height(20.dp)
+                    .pointerInput(durationMs) {
+                        detectTapGestures { offset ->
                             if (durationMs > 0L) {
-                                val target = (scrubFraction * durationMs).toLong()
+                                val f = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                val target = (f * durationMs).toLong()
                                 player.seekTo(target)
                                 positionMs = target
                             }
-                            isScrubbing = false
-                        },
-                        onDragCancel = { isScrubbing = false },
-                        onHorizontalDrag = { change, _ ->
-                            scrubFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
                         }
-                    )
-                },
-            contentAlignment = Alignment.Center
-        ) {
-            Box(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(if (isScrubbing) 3.5.dp else 2.dp)
-                    .background(Color.White.copy(alpha = 0.22f), CircleShape)
+                    }
+                    .pointerInput(durationMs) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                isScrubbing = true
+                                scrubFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            },
+                            onDragEnd = {
+                                if (durationMs > 0L) {
+                                    val target = (scrubFraction * durationMs).toLong()
+                                    player.seekTo(target)
+                                    positionMs = target
+                                }
+                                isScrubbing = false
+                            },
+                            onDragCancel = { isScrubbing = false },
+                            onHorizontalDrag = { change, _ ->
+                                scrubFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(activeFraction)
-                        .fillMaxHeight()
-                        .background(Color.White.copy(alpha = 0.90f), CircleShape)
-                )
+                        .fillMaxWidth()
+                        .height(if (isScrubbing) 3.5.dp else 2.dp)
+                        .background(Color.White.copy(alpha = 0.22f), CircleShape)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(activeFraction)
+                            .fillMaxHeight()
+                            .background(Color.White.copy(alpha = 0.90f), CircleShape)
+                    )
+                }
             }
         }
     }
 
-    // Three-Dot Menu (...) Sheet: Info, Save to Gallery, Move to Locked/Unlocked, Auto-Scroll Toggle (+ Delete)
+    // Three-Dot Menu (...) Sheet: Info, Copy Link, Save to Gallery, Move to Locked/Unlocked, Auto-Scroll Toggle (+ Delete)
     menuReel?.let { reel ->
+        val isVideoMenu = reel.mediaType == MediaType.VIDEO
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
             onDismissRequest = { menuReel = null },
@@ -508,6 +614,15 @@ fun VaultFeedScreen(
                     }
                 )
                 FeedSheetItem(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = "Copy Link",
+                    onClick = {
+                        menuReel = null
+                        clipboard.setText(AnnotatedString(reel.sourceUrl))
+                        onCopyLink("Link copied")
+                    }
+                )
+                FeedSheetItem(
                     icon = Icons.Rounded.Download,
                     label = "Save to Gallery",
                     onClick = {
@@ -527,43 +642,45 @@ fun VaultFeedScreen(
                         onMoveCategory(reel)
                     }
                 )
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clickable { onToggleAutoNext() }
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.SpaceBetween
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Auto-Scroll",
-                            style = MaterialTheme.typography.bodyMedium,
-                            fontWeight = FontWeight.Medium,
-                            color = VaultColors.TextPrimary
-                        )
-                        Text(
-                            text = if (autoNext) "Advances to next video when finished" else "Looping current video",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = VaultColors.TextSecondary
+                if (isVideoMenu) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable { onToggleAutoNext() }
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Auto-Scroll",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                color = VaultColors.TextPrimary
+                            )
+                            Text(
+                                text = if (autoNext) "Advances to next video when finished" else "Looping current video",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VaultColors.TextSecondary
+                            )
+                        }
+                        Switch(
+                            checked = autoNext,
+                            onCheckedChange = { onToggleAutoNext() },
+                            colors = SwitchDefaults.colors(
+                                checkedThumbColor = VaultColors.PitchBlack,
+                                checkedTrackColor = VaultColors.TextPrimary,
+                                uncheckedThumbColor = VaultColors.TextSecondary,
+                                uncheckedTrackColor = Color(0xFF2C2C2E),
+                                uncheckedBorderColor = Color.Transparent
+                            )
                         )
                     }
-                    Switch(
-                        checked = autoNext,
-                        onCheckedChange = { onToggleAutoNext() },
-                        colors = SwitchDefaults.colors(
-                            checkedThumbColor = VaultColors.PitchBlack,
-                            checkedTrackColor = VaultColors.TextPrimary,
-                            uncheckedThumbColor = VaultColors.TextSecondary,
-                            uncheckedTrackColor = Color(0xFF2C2C2E),
-                            uncheckedBorderColor = Color.Transparent
-                        )
-                    )
                 }
                 HorizontalDivider(color = config.defaultBorderColor, modifier = Modifier.padding(vertical = 4.dp))
                 FeedSheetItem(
                     icon = Icons.Rounded.DeleteOutline,
-                    label = "Delete",
+                    label = if (reel.isCarousel) "Delete Carousel" else "Delete",
                     tint = VaultColors.SubtleDanger,
                     onClick = {
                         menuReel = null
@@ -575,9 +692,12 @@ fun VaultFeedScreen(
         }
     }
 
-    // Video Info Sheet (title, source URL, file size, resolution, date)
+    // Media Info Sheet
     infoReel?.let { reel ->
-        val resolution = remember(reel.localVideoPath) { readVideoResolution(reel.localVideoPath) }
+        val isVideoInfo = reel.mediaType == MediaType.VIDEO
+        val resolution = remember(reel.localVideoPath, isVideoInfo) {
+            if (isVideoInfo) readVideoResolution(reel.localVideoPath) else readImageResolution(reel.localVideoPath)
+        }
         val dateStr = remember(reel.createdAt) {
             SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.getDefault()).format(Date(reel.createdAt))
         }
@@ -597,7 +717,7 @@ fun VaultFeedScreen(
                 verticalArrangement = Arrangement.spacedBy(12.dp)
             ) {
                 Text(
-                    text = "Video Info",
+                    text = if (isVideoInfo) "Video Info" else "Photo Info",
                     style = MaterialTheme.typography.titleMedium,
                     color = VaultColors.TextPrimary
                 )

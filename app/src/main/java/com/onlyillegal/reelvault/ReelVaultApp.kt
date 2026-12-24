@@ -2,6 +2,7 @@ package com.onlyillegal.reelvault
 
 import android.app.Application
 import com.onlyillegal.reelvault.data.db.ReelVaultDatabase
+import com.onlyillegal.reelvault.data.extractor.SecureCookieStore
 import com.onlyillegal.reelvault.data.extractor.VideoExtractor
 import com.onlyillegal.reelvault.data.extractor.YtDlpVideoExtractor
 import com.onlyillegal.reelvault.data.prefs.VaultPreferences
@@ -23,6 +24,9 @@ class ReelVaultApp : Application() {
     lateinit var storageManager: VaultStorageManager
         private set
 
+    lateinit var secureCookieStore: SecureCookieStore
+        private set
+
     lateinit var preferences: VaultPreferences
         private set
 
@@ -36,6 +40,9 @@ class ReelVaultApp : Application() {
         super.onCreate()
         database = ReelVaultDatabase.getInstance(this)
         storageManager = VaultStorageManager(this)
+        secureCookieStore = SecureCookieStore(this).also {
+            it.migrateFromLegacyFileIfNeeded(storageManager.cookiesFile)
+        }
         preferences = VaultPreferences(this)
         extractor = YtDlpVideoExtractor(this)
         downloadScheduler = DownloadScheduler(
