@@ -1,12 +1,16 @@
 package com.onlyillegal.reelvault
 
+import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
 import androidx.activity.compose.BackHandler
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.biometric.BiometricManager
 import androidx.biometric.BiometricPrompt
 import androidx.compose.animation.AnimatedVisibility
@@ -109,7 +113,21 @@ class MainActivity : FragmentActivity() {
                 var activeTab by remember { mutableStateOf(VaultTab.ADD) }
                 var appliedInitialTab by remember { mutableStateOf(false) }
 
+                val notificationPermissionLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.RequestPermission(),
+                    onResult = {}
+                )
+
                 LaunchedEffect(Unit) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                        val granted = ContextCompat.checkSelfPermission(
+                            this@MainActivity,
+                            Manifest.permission.POST_NOTIFICATIONS
+                        ) == PackageManager.PERMISSION_GRANTED
+                        if (!granted) {
+                            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                        }
+                    }
                     if (!appliedInitialTab) {
                         val initial = prefs.settingsFlow.first()
                         activeTab = if (initial.defaultLaunchTab == "SFW") VaultTab.SFW else VaultTab.ADD
@@ -440,9 +458,6 @@ class MainActivity : FragmentActivity() {
                                             autoNext = settings.autoNext,
                                             isFullscreen = isFullscreen,
                                             pinchToZoomEnabled = settings.pinchToZoomEnabled,
-                                            holdRight2xEnabled = settings.holdRight2xEnabled,
-                                            doubleTapFavoriteEnabled = settings.doubleTapFavoriteEnabled,
-                                            tapToMuteEnabled = settings.tapToMuteEnabled,
                                             isActiveScreen = true,
                                             onToggleFullscreen = { isFullscreen = !isFullscreen },
                                             onToggleMute = {
@@ -452,32 +467,8 @@ class MainActivity : FragmentActivity() {
                                             onToggleAutoNext = {
                                                 scope.launch { prefs.setAutoNext(!settings.autoNext) }
                                             },
-                                            onBackToGrid = {
-                                                isFullscreen = false
-                                                sfwViewMode = SectionViewMode.Grid
-                                            },
-                                            onToggleFavorite = { reel ->
-                                                scope.launch { reelDao.setFavorite(reel.id, !reel.isFavorite) }
-                                            },
                                             onSaveToGallery = ::saveItemToGallery,
                                             onMoveCategory = ::moveItemCategory,
-                                            onSaveFramePng = { reel, pos ->
-                                                scope.launch {
-                                                    storage.saveCurrentFramePng(reel, pos).fold(
-                                                        onSuccess = { showToast("Frame saved to Pictures/ReelVault") },
-                                                        onFailure = { showToast(it.message ?: "Frame export failed") }
-                                                    )
-                                                }
-                                            },
-                                            onExtractAudioM4a = { reel ->
-                                                scope.launch {
-                                                    storage.extractAudioM4a(reel).fold(
-                                                        onSuccess = { showToast("Audio saved to Music/ReelVault") },
-                                                        onFailure = { showToast(it.message ?: "Audio export failed") }
-                                                    )
-                                                }
-                                            },
-                                            onExportAndRemove = ::exportAndRemove,
                                             onDelete = ::deleteItem,
                                             onMarkWatched = { reel ->
                                                 if (!reel.isWatched) {
@@ -547,9 +538,6 @@ class MainActivity : FragmentActivity() {
                                                 autoNext = settings.autoNext,
                                                 isFullscreen = isFullscreen,
                                                 pinchToZoomEnabled = settings.pinchToZoomEnabled,
-                                                holdRight2xEnabled = settings.holdRight2xEnabled,
-                                                doubleTapFavoriteEnabled = settings.doubleTapFavoriteEnabled,
-                                                tapToMuteEnabled = settings.tapToMuteEnabled,
                                                 isActiveScreen = true,
                                                 onToggleFullscreen = { isFullscreen = !isFullscreen },
                                                 onToggleMute = {
@@ -559,32 +547,8 @@ class MainActivity : FragmentActivity() {
                                                 onToggleAutoNext = {
                                                     scope.launch { prefs.setAutoNext(!settings.autoNext) }
                                                 },
-                                                onBackToGrid = {
-                                                    isFullscreen = false
-                                                    nsfwViewMode = SectionViewMode.Grid
-                                                },
-                                                onToggleFavorite = { reel ->
-                                                    scope.launch { reelDao.setFavorite(reel.id, !reel.isFavorite) }
-                                                },
                                                 onSaveToGallery = ::saveItemToGallery,
                                                 onMoveCategory = ::moveItemCategory,
-                                                onSaveFramePng = { reel, pos ->
-                                                    scope.launch {
-                                                        storage.saveCurrentFramePng(reel, pos).fold(
-                                                            onSuccess = { showToast("Frame saved to Pictures/ReelVault") },
-                                                            onFailure = { showToast(it.message ?: "Frame export failed") }
-                                                        )
-                                                    }
-                                                },
-                                                onExtractAudioM4a = { reel ->
-                                                    scope.launch {
-                                                        storage.extractAudioM4a(reel).fold(
-                                                            onSuccess = { showToast("Audio saved to Music/ReelVault") },
-                                                            onFailure = { showToast(it.message ?: "Audio export failed") }
-                                                        )
-                                                    }
-                                                },
-                                                onExportAndRemove = ::exportAndRemove,
                                                 onDelete = ::deleteItem,
                                                 onMarkWatched = { reel ->
                                                     if (!reel.isWatched) {

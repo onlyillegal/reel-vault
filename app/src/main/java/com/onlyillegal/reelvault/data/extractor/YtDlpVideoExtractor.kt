@@ -118,17 +118,28 @@ class YtDlpVideoExtractor(
             val attempts = buildYtDlpAttempts(url)
             var lastError: Throwable? = null
 
+            val masterCookieSnapshot = validCookies?.let { runCatching { it.readText() }.getOrNull() }
+            var noVideoFormatsDetected = false
+
             for ((idx, extraArgs) in attempts.withIndex()) {
                 // Clean any partial debris from previous failed attempt
                 jobDir.listFiles()?.forEach { it.deleteRecursively() }
                 logBuilder.appendLine("\n[Attempt ${idx + 1}/${attempts.size}] extraArgs=$extraArgs")
+
+                // NEVER pass master cookies.txt directly to yt-dlp (prevents session cookie corruption)
+                val tempCookieCopy = if (masterCookieSnapshot != null) {
+                    File(jobDir, "cookies_copy_${taskId}.txt").apply { writeText(masterCookieSnapshot) }
+                } else {
+                    null
+                }
+
                 try {
                     val result = executeYtDlpAttempt(
                         url = url,
                         taskId = taskId,
                         jobDir = jobDir,
                         platform = platform,
-                        cookiesFile = validCookies,
+                        cookiesFile = tempCookieCopy,
                         extraArgs = extraArgs,
                         onProgress = onProgress,
                         logBuilder = logBuilder
@@ -140,6 +151,13 @@ class YtDlpVideoExtractor(
                     lastError = t
                     val msg = t.message.orEmpty()
                     logBuilder.appendLine("ERROR: $msg")
+                    if (msg.contains("No video formats found", ignoreCase = true) ||
+                        msg.contains("There is no video in this post", ignoreCase = true)
+                    ) {
+                        noVideoFormatsDetected = true
+                        logBuilder.appendLine("Detected image/carousel post — jumping directly to photo extractor.")
+                        break
+                    }
                     if (msg.contains("WARNING: Your yt-dlp version", ignoreCase = true) ||
                         msg.contains("is older than", ignoreCase = true)
                     ) {
@@ -147,17 +165,26 @@ class YtDlpVideoExtractor(
                             "HINT: yt-dlp is outdated. Open Settings -> Update Extractor (Nightly) and retry."
                         )
                     }
+                } finally {
+                    runCatching { tempCookieCopy?.delete() }
                 }
             }
 
             // 4. Platform-specific photo / gallery / carousel fallbacks (full original resolution)
             if (UrlUtils.isRedditUrl(url)) {
                 logBuilder.appendLine("\n[Fallback] Reddit JSON API (OkHttp + FFmpeg + WebView bridge)")
-                val redditMedia = tryRedditJsonFallback(url, jobDir, taskId, validCookies, onProgress, logBuilder)
+                val redditCookieCopy = masterCookieSnapshot?.let {
+                    File(jobDir, "reddit_cookies_${taskId}.txt").apply { writeText(it) }
+                }
+                val redditMedia = try {
+                    tryRedditJsonFallback(url, jobDir, taskId, redditCookieCopy, onProgress, logBuilder)
+                } finally {
+                    runCatching { redditCookieCopy?.delete() }
+                }
                 if (redditMedia != null) return@runCatching redditMedia
             }
 
-            if (UrlUtils.isInstagramUrl(url)) {
+            if (UrlUtils.isInstagramUrl(url) || noVideoFormatsDetected) {
                 logBuilder.appendLine("\n[Fallback] Instagram page/embed photo & carousel extractor")
                 val igMedia = tryInstagramFallback(url, jobDir, taskId, cookieHeader, onProgress, logBuilder)
                 if (igMedia != null) return@runCatching igMedia
@@ -905,36 +932,99 @@ class YtDlpVideoExtractor(
     ): ExtractedMedia? {
         return runCatching {
             val cleanUrl = url.substringBefore('?').trimEnd('/') + "/"
-            val html = httpGetString(cleanUrl, cookieHeader, browserUserAgent)
-                ?: httpGetString("${cleanUrl}embed/captioned/", cookieHeader, browserUserAgent)
-                ?: return null
+            val imageUrls = LinkedHashSet<String>()
+            var foundVideoUrl: String? = null
+            var postTitle = "Instagram post"
 
-            // Check for embedded video URL first
-            val videoRegex = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""")
-            val videoUrl = videoRegex.find(html)?.groupValues?.getOrNull(1)?.unescapeJsonUrl()
-            if (!videoUrl.isNullOrBlank()) {
-                val v = downloadDirectVideo(videoUrl, jobDir, taskId, "Instagram", cookieHeader, onProgress)
-                if (v != null) {
-                    logBuilder.appendLine("Instagram fallback video_url succeeded")
-                    return v
+            // A. Try Instagram web JSON endpoint (?__a=1&__d=dis) with IG App ID header via OkHttp
+            runCatching {
+                val reqBuilder = Request.Builder()
+                    .url("${cleanUrl}?__a=1&__d=dis")
+                    .header("User-Agent", browserUserAgent)
+                    .header("X-IG-App-ID", "936619743392459")
+                    .header("X-Requested-With", "XMLHttpRequest")
+                    .header("Accept", "application/json")
+                if (!cookieHeader.isNullOrBlank()) reqBuilder.header("Cookie", cookieHeader)
+                httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                    val body = resp.body?.string()
+                    if (resp.isSuccessful && !body.isNullOrBlank() && body.trimStart().startsWith("{")) {
+                        val root = JSONObject(body)
+                        val media = root.optJSONObject("graphql")?.optJSONObject("shortcode_media")
+                            ?: root.optJSONArray("items")?.optJSONObject(0)
+                        if (media != null) {
+                            postTitle = media.optJSONObject("edge_media_to_caption")
+                                ?.optJSONArray("edges")?.optJSONObject(0)
+                                ?.optJSONObject("node")?.optString("text")?.take(100)
+                                ?: media.optJSONObject("caption")?.optString("text")?.take(100)
+                                ?: postTitle
+                            foundVideoUrl = media.optString("video_url").takeIf { it.startsWith("http") }
+
+                            val edges = media.optJSONObject("edge_sidecar_to_children")?.optJSONArray("edges")
+                            if (edges != null) {
+                                for (i in 0 until edges.length()) {
+                                    val u = edges.getJSONObject(i).optJSONObject("node")?.optString("display_url")
+                                    if (!u.isNullOrBlank() && u.startsWith("http")) imageUrls.add(u)
+                                }
+                            }
+                            val carousel = media.optJSONArray("carousel_media")
+                            if (carousel != null) {
+                                for (i in 0 until carousel.length()) {
+                                    pickBestIgCandidateUrl(carousel.getJSONObject(i))?.let { imageUrls.add(it) }
+                                }
+                            }
+                            if (imageUrls.isEmpty()) {
+                                val single = media.optString("display_url").takeIf { it.startsWith("http") }
+                                    ?: pickBestIgCandidateUrl(media)
+                                if (single != null) imageUrls.add(single)
+                            }
+                        }
+                        logBuilder.appendLine("IG ?__a=1 parsed: images=${imageUrls.size}, video=${foundVideoUrl != null}")
+                    } else {
+                        logBuilder.appendLine("IG ?__a=1 skipped: HTTP ${resp.code}")
+                    }
                 }
             }
 
-            // Extract full-resolution display_url entries for single photo or carousel slides
-            val displayRegex = Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""")
-            val imageUrls = LinkedHashSet<String>()
-            displayRegex.findAll(html).forEach { match ->
-                val raw = match.groupValues[1].unescapeJsonUrl()
-                if (raw.startsWith("http")) imageUrls.add(raw)
+            // B. Try post HTML and /embed/captioned/ HTML parsing
+            if (foundVideoUrl == null && imageUrls.isEmpty()) {
+                val pages = listOf(cleanUrl, "${cleanUrl}embed/captioned/")
+                for (page in pages) {
+                    val html = httpGetString(page, cookieHeader, browserUserAgent) ?: continue
+                    logBuilder.appendLine("IG HTML fetched ($page): len=${html.length}")
+                    val videoRegex = Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""")
+                    videoRegex.find(html)?.groupValues?.getOrNull(1)?.unescapeJsonUrl()?.let {
+                        if (foundVideoUrl == null) foundVideoUrl = it
+                    }
+                    Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""").findAll(html).forEach { match ->
+                        val raw = match.groupValues[1].unescapeJsonUrl()
+                        if (raw.startsWith("http") && !raw.contains("profile_pic")) imageUrls.add(raw)
+                    }
+                    if (imageUrls.isEmpty()) {
+                        Regex(""""candidates"\s*:\s*\[\s*\{\s*"width"\s*:\s*\d+\s*,\s*"height"\s*:\s*\d+\s*,\s*"url"\s*:\s*"(https?:[^"]+)"""")
+                            .findAll(html).forEach { m ->
+                                val raw = m.groupValues[1].unescapeJsonUrl()
+                                if (raw.startsWith("http") && !raw.contains("s150x150") && !raw.contains("s320x320")) {
+                                    imageUrls.add(raw)
+                                }
+                            }
+                    }
+                    if (imageUrls.isEmpty()) {
+                        val ogRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
+                        ogRegex.find(html)?.groupValues?.getOrNull(1)
+                            ?.replace("&amp;", "&")
+                            ?.takeIf { it.startsWith("http") }
+                            ?.let { imageUrls.add(it) }
+                    }
+                    if (foundVideoUrl != null || imageUrls.isNotEmpty()) break
+                }
             }
 
-            // Also check og:image if no display_url JSON was found
-            if (imageUrls.isEmpty()) {
-                val ogRegex = Regex("""<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']""")
-                ogRegex.find(html)?.groupValues?.getOrNull(1)
-                    ?.replace("&amp;", "&")
-                    ?.takeIf { it.startsWith("http") }
-                    ?.let { imageUrls.add(it) }
+            if (!foundVideoUrl.isNullOrBlank()) {
+                val v = downloadDirectVideo(foundVideoUrl!!, jobDir, taskId, "Instagram", cookieHeader, onProgress)
+                if (v != null) {
+                    logBuilder.appendLine("Instagram fallback video_url succeeded")
+                    return v.copy(title = postTitle)
+                }
             }
 
             if (imageUrls.isEmpty()) {
@@ -943,7 +1033,7 @@ class YtDlpVideoExtractor(
             }
 
             val downloaded = mutableListOf<File>()
-            imageUrls.take(20).forEachIndexed { idx, imgUrl ->
+            imageUrls.take(25).forEachIndexed { idx, imgUrl ->
                 onProgress((idx + 1).toFloat() / imageUrls.size.coerceAtLeast(1), 0L, "Downloading photo")
                 val f = downloadDirectImage(imgUrl, jobDir, taskId, idx, cookieHeader)
                 if (f != null) downloaded.add(f)
@@ -955,7 +1045,7 @@ class YtDlpVideoExtractor(
                     mediaType = MediaType.PHOTO,
                     mediaFiles = downloaded,
                     thumbFile = downloaded.first(),
-                    title = "Instagram post",
+                    title = postTitle,
                     platform = "Instagram",
                     durationMs = 0L,
                     fileSizeBytes = downloaded.sumOf { it.length() }
@@ -966,6 +1056,22 @@ class YtDlpVideoExtractor(
         }.onFailure {
             logBuilder.appendLine("Instagram fallback error: ${it.message}")
         }.getOrNull()
+    }
+
+    private fun pickBestIgCandidateUrl(obj: JSONObject): String? {
+        val candidates = obj.optJSONObject("image_versions2")?.optJSONArray("candidates") ?: return null
+        var bestUrl: String? = null
+        var bestArea = -1L
+        for (i in 0 until candidates.length()) {
+            val c = candidates.optJSONObject(i) ?: continue
+            val u = c.optString("url")
+            val area = c.optLong("width", 0L) * c.optLong("height", 0L)
+            if (u.startsWith("http") && area > bestArea) {
+                bestArea = area
+                bestUrl = u
+            }
+        }
+        return bestUrl
     }
 
     private fun downloadDirectVideo(

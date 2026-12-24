@@ -306,8 +306,8 @@ fun SettingsScreen(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         ToggleRow(
                             icon = Icons.Rounded.Tune,
-                            title = "Auto-Next Video",
-                            subtitle = if (settings.autoNext) "Advances when clip finishes" else "Loops current clip",
+                            title = "Auto-Scroll",
+                            subtitle = if (settings.autoNext) "Advances to next video when finished" else "Loops current video",
                             checked = settings.autoNext,
                             onCheckedChange = onSetAutoNext
                         )
@@ -324,27 +324,6 @@ fun SettingsScreen(
                             subtitle = "Zoom videos & photos manually beyond Fit",
                             checked = settings.pinchToZoomEnabled,
                             onCheckedChange = onSetPinchToZoom
-                        )
-                        HorizontalDivider(color = config.defaultBorderColor)
-                        ToggleRow(
-                            title = "Hold Right Edge for 2× Speed",
-                            subtitle = "Press and hold right edge of videos to fast-forward",
-                            checked = settings.holdRight2xEnabled,
-                            onCheckedChange = onSetHoldRight2x
-                        )
-                        HorizontalDivider(color = config.defaultBorderColor)
-                        ToggleRow(
-                            title = "Double-Tap Favorite",
-                            subtitle = "Double-tap center of videos to toggle favorite",
-                            checked = settings.doubleTapFavoriteEnabled,
-                            onCheckedChange = onSetDoubleTapFavorite
-                        )
-                        HorizontalDivider(color = config.defaultBorderColor)
-                        ToggleRow(
-                            title = "Tap to Mute / Unmute",
-                            subtitle = "Single tap toggles audio while watching videos",
-                            checked = settings.tapToMuteEnabled,
-                            onCheckedChange = onSetTapToMute
                         )
                     }
                 }

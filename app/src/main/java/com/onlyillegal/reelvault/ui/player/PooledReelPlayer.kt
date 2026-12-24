@@ -108,6 +108,12 @@ class PooledReelPlayer(context: Context) {
         }
     }
 
+    fun togglePlayPause(): Boolean {
+        val next = !exoPlayer.playWhenReady
+        exoPlayer.playWhenReady = next
+        return next
+    }
+
     fun stopAndClear() {
         currentPath = null
         _firstFrameRendered.value = false

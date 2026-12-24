@@ -26,6 +26,8 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -46,6 +48,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -68,8 +71,13 @@ import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import kotlinx.coroutines.launch
 import java.io.File
 
+/**
+ * Bottom-anchored media grid (reverseLayout = true so newest items appear at the bottom,
+ * scrolling upward for older items) with in-vault horizontal swiping between All / Videos / Photos.
+ */
 @OptIn(ExperimentalFoundationApi::class)
 @Composable
 fun VaultGridScreen(
@@ -87,16 +95,30 @@ fun VaultGridScreen(
 ) {
     val config = LocalGlassConfig.current
     val haptics = LocalHapticFeedback.current
+    val scope = rememberCoroutineScope()
+
+    val filters = remember { listOf(MediaFilter.ALL, MediaFilter.VIDEOS, MediaFilter.PHOTOS) }
+    val initialPage = filters.indexOf(activeFilter).coerceAtLeast(0)
+    val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { filters.size })
+
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var showBatchExportConfirm by remember { mutableStateOf(false) }
 
-    val filteredItems = remember(allItems, activeFilter) {
-        when (activeFilter) {
-            MediaFilter.ALL -> allItems
-            MediaFilter.VIDEOS -> allItems.filter { it.mediaType == MediaType.VIDEO }
-            MediaFilter.PHOTOS -> allItems.filter { it.mediaType == MediaType.PHOTO }
+    // Keep chip filter synced with horizontal pager swiping strictly within this vault
+    LaunchedEffect(pagerState.currentPage) {
+        val currentFilter = filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }
+        if (currentFilter != activeFilter) {
+            onFilterChange(currentFilter)
         }
+    }
+
+    val videosOnly = remember(allItems) { allItems.filter { it.mediaType == MediaType.VIDEO } }
+    val photosOnly = remember(allItems) { allItems.filter { it.mediaType == MediaType.PHOTO } }
+    val currentPageItems = when (filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }) {
+        MediaFilter.ALL -> allItems
+        MediaFilter.VIDEOS -> videosOnly
+        MediaFilter.PHOTOS -> photosOnly
     }
 
     val inSelectionMode = selectedIds.isNotEmpty()
@@ -116,7 +138,7 @@ fun VaultGridScreen(
             .statusBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Minimal header with count or multi-select controls
+            // Minimal header
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -134,7 +156,7 @@ fun VaultGridScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (inSelectionMode) "${selectedIds.size} selected" else "${filteredItems.size}",
+                        text = if (inSelectionMode) "${selectedIds.size} selected" else "${currentPageItems.size}",
                         style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                         color = VaultColors.TextPrimary
                     )
@@ -146,17 +168,17 @@ fun VaultGridScreen(
                             modifier = Modifier
                                 .height(34.dp)
                                 .clickable {
-                                    selectedIds = if (selectedIds.size == filteredItems.size) {
+                                    selectedIds = if (selectedIds.size == currentPageItems.size) {
                                         emptySet()
                                     } else {
-                                        filteredItems.map { it.id }.toSet()
+                                        currentPageItems.map { it.id }.toSet()
                                     }
                                 },
                             shape = RoundedCornerShape(17.dp),
                             fillColor = VaultColors.GlassFillSubtle
                         ) {
                             Text(
-                                text = if (selectedIds.size == filteredItems.size) "None" else "All",
+                                text = if (selectedIds.size == currentPageItems.size) "None" else "All",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = VaultColors.TextPrimary,
                                 modifier = Modifier.padding(horizontal = 12.dp)
@@ -178,7 +200,7 @@ fun VaultGridScreen(
                 }
             }
 
-            // Compact All / Videos / Photos filter chips
+            // In-vault filter chips synced with HorizontalPager (All / Videos / Photos)
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -186,177 +208,194 @@ fun VaultGridScreen(
                     .padding(bottom = 10.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                FilterChipPill(
-                    label = "All",
-                    selected = activeFilter == MediaFilter.ALL,
-                    onClick = { onFilterChange(MediaFilter.ALL) }
-                )
-                FilterChipPill(
-                    label = "Videos",
-                    selected = activeFilter == MediaFilter.VIDEOS,
-                    onClick = { onFilterChange(MediaFilter.VIDEOS) }
-                )
-                FilterChipPill(
-                    label = "Photos",
-                    selected = activeFilter == MediaFilter.PHOTOS,
-                    onClick = { onFilterChange(MediaFilter.PHOTOS) }
-                )
-            }
-
-            if (filteredItems.isEmpty()) {
-                Box(
-                    modifier = Modifier.fillMaxSize(),
-                    contentAlignment = Alignment.Center
-                ) {
-                    Text(
-                        text = when (activeFilter) {
-                            MediaFilter.ALL -> if (category == VaultCategory.NSFW) "No private items" else "Vault is empty"
-                            MediaFilter.VIDEOS -> "No videos"
-                            MediaFilter.PHOTOS -> "No photos"
-                        },
-                        style = MaterialTheme.typography.titleMedium,
-                        color = VaultColors.TextSecondary
+                filters.forEachIndexed { idx, filter ->
+                    val label = when (filter) {
+                        MediaFilter.ALL -> "All"
+                        MediaFilter.VIDEOS -> "Videos"
+                        MediaFilter.PHOTOS -> "Photos"
+                    }
+                    FilterChipPill(
+                        label = label,
+                        selected = pagerState.currentPage == idx,
+                        onClick = {
+                            scope.launch { pagerState.animateScrollToPage(idx) }
+                        }
                     )
                 }
-            } else {
-                LazyVerticalGrid(
-                    columns = GridCells.Fixed(columns.coerceIn(2, 4)),
-                    contentPadding = PaddingValues(start = 2.dp, end = 2.dp, bottom = 120.dp),
-                    horizontalArrangement = Arrangement.spacedBy(2.dp),
-                    verticalArrangement = Arrangement.spacedBy(2.dp),
-                    modifier = Modifier.fillMaxSize()
-                ) {
-                    items(filteredItems, key = { it.id }) { item ->
-                        val isSelected = item.id in selectedIds
-                        val isVideo = item.mediaType == MediaType.VIDEO
+            }
 
-                        Box(
-                            modifier = Modifier
-                                .aspectRatio(9f / 13f)
-                                .background(Color(0xFF0E0E10))
-                                .combinedClickable(
-                                    onClick = {
-                                        if (inSelectionMode) {
-                                            selectedIds = if (isSelected) selectedIds - item.id
-                                            else selectedIds + item.id
-                                        } else {
-                                            onOpenItem(item)
+            // HorizontalPager strictly inside the active vault (never crosses SFW <-> Locked)
+            HorizontalPager(
+                state = pagerState,
+                userScrollEnabled = !inSelectionMode,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f)
+            ) { page ->
+                val pageFilter = filters.getOrElse(page) { MediaFilter.ALL }
+                val pageItems = when (pageFilter) {
+                    MediaFilter.ALL -> allItems
+                    MediaFilter.VIDEOS -> videosOnly
+                    MediaFilter.PHOTOS -> photosOnly
+                }
+
+                if (pageItems.isEmpty()) {
+                    Box(
+                        modifier = Modifier.fillMaxSize(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = when (pageFilter) {
+                                MediaFilter.ALL -> if (category == VaultCategory.NSFW) "No private items" else "Vault is empty"
+                                MediaFilter.VIDEOS -> "No videos"
+                                MediaFilter.PHOTOS -> "No photos"
+                            },
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VaultColors.TextSecondary
+                        )
+                    }
+                } else {
+                    // Bottom-anchored LazyVerticalGrid: newest items (index 0) sit at the bottom;
+                    // scrolling upward reveals older items.
+                    LazyVerticalGrid(
+                        columns = GridCells.Fixed(columns.coerceIn(2, 4)),
+                        reverseLayout = true,
+                        contentPadding = PaddingValues(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 108.dp),
+                        horizontalArrangement = Arrangement.spacedBy(2.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                        modifier = Modifier.fillMaxSize()
+                    ) {
+                        items(pageItems, key = { it.id }) { item ->
+                            val isSelected = item.id in selectedIds
+                            val isVideo = item.mediaType == MediaType.VIDEO
+
+                            Box(
+                                modifier = Modifier
+                                    .aspectRatio(9f / 13f)
+                                    .background(Color(0xFF0E0E10))
+                                    .combinedClickable(
+                                        onClick = {
+                                            if (inSelectionMode) {
+                                                selectedIds = if (isSelected) selectedIds - item.id
+                                                else selectedIds + item.id
+                                            } else {
+                                                onOpenItem(item)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            selectedIds = selectedIds + item.id
                                         }
-                                    },
-                                    onLongClick = {
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        selectedIds = selectedIds + item.id
-                                    }
-                                )
-                        ) {
-                            val previewPath = item.thumbPath.ifBlank { item.localVideoPath }
-                            if (previewPath.isNotEmpty() && File(previewPath).exists()) {
-                                AsyncImage(
-                                    model = File(previewPath),
-                                    contentDescription = null,
-                                    contentScale = ContentScale.Crop,
-                                    modifier = Modifier.fillMaxSize()
-                                )
-                            }
-
-                            if (isSelected) {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(Color.Black.copy(alpha = 0.45f))
-                                        .border(2.dp, Color.White.copy(alpha = 0.90f))
-                                )
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(6.dp)
-                                        .size(22.dp)
-                                        .background(VaultColors.TextPrimary, CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
+                                    )
+                            ) {
+                                val previewPath = item.thumbPath.ifBlank { item.localVideoPath }
+                                if (previewPath.isNotEmpty() && File(previewPath).exists()) {
+                                    AsyncImage(
+                                        model = File(previewPath),
                                         contentDescription = null,
-                                        tint = VaultColors.PitchBlack,
-                                        modifier = Modifier.size(14.dp)
+                                        contentScale = ContentScale.Crop,
+                                        modifier = Modifier.fillMaxSize()
                                     )
                                 }
-                            } else if (item.savedToGallery) {
-                                Box(
-                                    modifier = Modifier
-                                        .align(Alignment.TopEnd)
-                                        .padding(6.dp)
-                                        .size(18.dp)
-                                        .background(Color.Black.copy(alpha = 0.58f), CircleShape),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Rounded.Check,
-                                        contentDescription = null,
-                                        tint = VaultColors.SavedCheck,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                }
-                            }
 
-                            // Crisp ▶ video or IMG / carousel badge
-                            if (showBadges) {
-                                if (isVideo) {
-                                    Row(
+                                if (isSelected) {
+                                    Box(
                                         modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(5.dp)
-                                            .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
-                                            .padding(horizontal = 4.dp, vertical = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .fillMaxSize()
+                                            .background(Color.Black.copy(alpha = 0.45f))
+                                            .border(2.dp, Color.White.copy(alpha = 0.90f))
+                                    )
+                                    Box(
+                                        modifier = Modifier
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .size(22.dp)
+                                            .background(VaultColors.TextPrimary, CircleShape),
+                                        contentAlignment = Alignment.Center
                                     ) {
                                         Icon(
-                                            imageVector = Icons.Rounded.PlayArrow,
+                                            imageVector = Icons.Rounded.Check,
                                             contentDescription = null,
-                                            tint = Color.White,
-                                            modifier = Modifier.size(11.dp)
+                                            tint = VaultColors.PitchBlack,
+                                            modifier = Modifier.size(14.dp)
                                         )
-                                        if (item.durationMs > 0L) {
-                                            Spacer(modifier = Modifier.width(2.dp))
-                                            Text(
-                                                text = FormatUtils.formatDuration(item.durationMs),
-                                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                                                color = Color.White
-                                            )
-                                        }
                                     }
-                                } else {
-                                    Row(
+                                } else if (item.savedToGallery) {
+                                    Box(
                                         modifier = Modifier
-                                            .align(Alignment.BottomEnd)
-                                            .padding(5.dp)
-                                            .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
-                                            .padding(horizontal = 5.dp, vertical = 2.dp),
-                                        verticalAlignment = Alignment.CenterVertically
+                                            .align(Alignment.TopEnd)
+                                            .padding(6.dp)
+                                            .size(18.dp)
+                                            .background(Color.Black.copy(alpha = 0.58f), CircleShape),
+                                        contentAlignment = Alignment.Center
                                     ) {
-                                        if (item.isCarousel) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Check,
+                                            contentDescription = null,
+                                            tint = VaultColors.SavedCheck,
+                                            modifier = Modifier.size(12.dp)
+                                        )
+                                    }
+                                }
+
+                                if (showBadges) {
+                                    if (isVideo) {
+                                        Row(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(5.dp)
+                                                .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
                                             Icon(
-                                                imageVector = Icons.Rounded.Collections,
+                                                imageVector = Icons.Rounded.PlayArrow,
                                                 contentDescription = null,
                                                 tint = Color.White,
-                                                modifier = Modifier.size(10.dp)
+                                                modifier = Modifier.size(11.dp)
                                             )
-                                            Spacer(modifier = Modifier.width(3.dp))
-                                            Text(
-                                                text = "${item.slideCount}",
-                                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                                                color = Color.White
-                                            )
-                                        } else {
-                                            Text(
-                                                text = "IMG",
-                                                style = MaterialTheme.typography.labelMedium.copy(
-                                                    fontSize = 9.sp,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    letterSpacing = 0.4.sp
-                                                ),
-                                                color = Color.White
-                                            )
+                                            if (item.durationMs > 0L) {
+                                                Spacer(modifier = Modifier.width(2.dp))
+                                                Text(
+                                                    text = FormatUtils.formatDuration(item.durationMs),
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                                    color = Color.White
+                                                )
+                                            }
+                                        }
+                                    } else {
+                                        Row(
+                                            modifier = Modifier
+                                                .align(Alignment.BottomEnd)
+                                                .padding(5.dp)
+                                                .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
+                                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            if (item.isCarousel) {
+                                                Icon(
+                                                    imageVector = Icons.Rounded.Collections,
+                                                    contentDescription = null,
+                                                    tint = Color.White,
+                                                    modifier = Modifier.size(10.dp)
+                                                )
+                                                Spacer(modifier = Modifier.width(3.dp))
+                                                Text(
+                                                    text = "${item.slideCount}",
+                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                                    color = Color.White
+                                                )
+                                            } else {
+                                                Text(
+                                                    text = "IMG",
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontSize = 9.sp,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        letterSpacing = 0.4.sp
+                                                    ),
+                                                    color = Color.White
+                                                )
+                                            }
                                         }
                                     }
                                 }

@@ -1,11 +1,14 @@
 package com.onlyillegal.reelvault.worker
 
+import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.content.Context
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
 import androidx.core.app.NotificationCompat
+import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
@@ -28,6 +31,7 @@ class DownloadWorker(
         val url = inputData.getString(KEY_URL) ?: return Result.failure()
         val categoryName = inputData.getString(KEY_CATEGORY) ?: VaultCategory.SFW.name
         val category = runCatching { VaultCategory.valueOf(categoryName) }.getOrDefault(VaultCategory.SFW)
+        val isPrivate = category == VaultCategory.NSFW
 
         val app = applicationContext as ReelVaultApp
         val taskDao = app.database.downloadTaskDao()
@@ -37,9 +41,20 @@ class DownloadWorker(
         val settings = app.preferences.settingsFlow.first()
 
         ensureChannel()
-        val notificationTitle = if (category == VaultCategory.NSFW) "Private item" else "Saving item"
+        val progressNotifId = taskId.hashCode()
+        val resultNotifId = progressNotifId xor 0x55AA
+        val activeTitle = if (isPrivate) "Downloading private item..." else "Downloading item..."
+
         runCatching {
-            setForeground(createForegroundInfo(taskId, notificationTitle, 0, indeterminate = true))
+            setForeground(
+                createForegroundInfo(
+                    notifId = progressNotifId,
+                    title = activeTitle,
+                    contentText = "Preparing...",
+                    progress = 0,
+                    indeterminate = true
+                )
+            )
         }
 
         taskDao.updateProgress(
@@ -47,7 +62,7 @@ class DownloadWorker(
             status = DownloadStatus.EXTRACTING,
             progress = 0f,
             etaSeconds = 0L,
-            title = if (category == VaultCategory.NSFW) "Private item" else "",
+            title = if (isPrivate) "Private item" else "",
             errorMessage = null,
             errorLog = null
         )
@@ -66,9 +81,16 @@ class DownloadWorker(
             taskId = taskId,
             tempDir = storage.tempDir,
             cookiesFile = cookies,
-            onProgress = { progress, eta, _ ->
+            onProgress = { progress, eta, statusLine ->
                 val now = System.currentTimeMillis()
-                if (now - lastDbUpdate > 300L || progress >= 0.99f) {
+                val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
+                    statusLine.contains("Merging", ignoreCase = true) ||
+                    statusLine.contains("ffmpeg", ignoreCase = true) ||
+                    statusLine.contains("Muxing", ignoreCase = true)
+                val isExtracting = progress <= 0f && !isMuxing
+                val pct = (progress * 100).toInt().coerceIn(0, 100)
+
+                if (now - lastDbUpdate > 280L || progress >= 0.99f || isMuxing) {
                     lastDbUpdate = now
                     app.backgroundScopeLaunch {
                         taskDao.updateProgress(
@@ -76,22 +98,30 @@ class DownloadWorker(
                             status = if (progress > 0f) DownloadStatus.DOWNLOADING else DownloadStatus.EXTRACTING,
                             progress = progress,
                             etaSeconds = eta,
-                            title = if (category == VaultCategory.NSFW) "Private item" else "",
+                            title = if (isPrivate) "Private item" else "",
                             errorMessage = null,
                             errorLog = null
                         )
                     }
                 }
-                if (now - lastNotifUpdate > 750L) {
+
+                if (now - lastNotifUpdate > 550L || isMuxing || pct == 100) {
                     lastNotifUpdate = now
-                    val pct = (progress * 100).toInt().coerceIn(0, 100)
-                    runCatching {
-                        val nm = applicationContext.getSystemService(NotificationManager::class.java)
-                        nm.notify(
-                            taskId.hashCode(),
-                            buildNotification(notificationTitle, pct, indeterminate = pct == 0)
-                        )
+                    val text = when {
+                        isMuxing -> if (isPrivate) "Processing..." else "Muxing video & audio..."
+                        isExtracting -> "Preparing..."
+                        eta > 0L -> "$pct% • ${eta}s left"
+                        else -> "$pct%"
                     }
+                    postNotificationSafe(
+                        notifId = progressNotifId,
+                        notification = buildProgressNotification(
+                            title = activeTitle,
+                            contentText = text,
+                            progress = pct,
+                            indeterminate = isMuxing || isExtracting
+                        )
+                    )
                 }
             }
         )
@@ -139,7 +169,6 @@ class DownloadWorker(
                         )
                     )
                 } else {
-                    // Photo or multi-photo carousel — keep exact untouched original files
                     extracted.mediaFiles.forEachIndexed { idx, srcPhoto ->
                         val ext = srcPhoto.extension.lowercase().ifBlank { "jpg" }
                         val targetPhoto = storage.photoFileFor(category, taskId, idx, ext)
@@ -166,7 +195,6 @@ class DownloadWorker(
                     )
                 }
 
-                // Clean temp folder immediately
                 runCatching { File(storage.tempDir, taskId).deleteRecursively() }
 
                 taskDao.updateProgress(
@@ -174,9 +202,20 @@ class DownloadWorker(
                     status = DownloadStatus.COMPLETED,
                     progress = 1f,
                     etaSeconds = 0L,
-                    title = if (category == VaultCategory.NSFW) "Private item" else extracted.title,
+                    title = if (isPrivate) "Private item" else extracted.title,
                     errorMessage = null,
                     errorLog = null
+                )
+
+                val doneTitle = if (isPrivate) "Private item saved" else "Download complete"
+                val doneText = when {
+                    isPrivate -> "Saved to locked vault"
+                    extracted.mediaFiles.size > 1 -> "Saved ${extracted.mediaFiles.size} photos to vault"
+                    else -> extracted.title.take(64).ifBlank { "Saved to vault" }
+                }
+                postNotificationSafe(
+                    notifId = resultNotifId,
+                    notification = buildFinalNotification(doneTitle, doneText, isError = false)
                 )
                 Result.success()
             },
@@ -187,14 +226,22 @@ class DownloadWorker(
                 } else {
                     error.stackTraceToString().take(4000)
                 }
+                val shortErr = error.message?.take(160) ?: "Download failed"
                 taskDao.updateProgress(
                     id = taskId,
                     status = DownloadStatus.FAILED,
                     progress = 0f,
                     etaSeconds = 0L,
-                    title = if (category == VaultCategory.NSFW) "Private item" else "",
-                    errorMessage = error.message?.take(160) ?: "Download failed",
+                    title = if (isPrivate) "Private item" else "",
+                    errorMessage = shortErr,
                     errorLog = fullLog
+                )
+
+                val failTitle = if (isPrivate) "Private download failed" else "Download failed"
+                val failText = if (isPrivate) "Tap app to retry or inspect log" else shortErr
+                postNotificationSafe(
+                    notifId = resultNotifId,
+                    notification = buildFinalNotification(failTitle, failText, isError = true)
                 )
                 Result.failure()
             }
@@ -210,35 +257,78 @@ class DownloadWorker(
         }
     }
 
+    private fun canPostNotifications(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            ContextCompat.checkSelfPermission(
+                applicationContext,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+        } else {
+            true
+        }
+    }
+
+    private fun postNotificationSafe(notifId: Int, notification: android.app.Notification) {
+        if (!canPostNotifications()) return
+        runCatching {
+            val nm = applicationContext.getSystemService(NotificationManager::class.java)
+            nm.notify(notifId, notification)
+        }
+    }
+
     private fun createForegroundInfo(
-        taskId: String,
+        notifId: Int,
         title: String,
+        contentText: String,
         progress: Int,
         indeterminate: Boolean
     ): ForegroundInfo {
-        val notification = buildNotification(title, progress, indeterminate)
+        val notification = buildProgressNotification(title, contentText, progress, indeterminate)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(
-                taskId.hashCode(),
+                notifId,
                 notification,
                 ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC
             )
         } else {
-            ForegroundInfo(taskId.hashCode(), notification)
+            ForegroundInfo(notifId, notification)
         }
     }
 
-    private fun buildNotification(title: String, progress: Int, indeterminate: Boolean) =
-        NotificationCompat.Builder(applicationContext, CHANNEL_ID)
-            .setSmallIcon(android.R.drawable.stat_sys_download)
-            .setContentTitle(title)
-            .setContentText(if (indeterminate) "Preparing..." else "$progress%")
-            .setProgress(100, progress, indeterminate)
-            .setOngoing(true)
-            .setSilent(true)
-            .setPriority(NotificationCompat.PRIORITY_LOW)
-            .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-            .build()
+    private fun buildProgressNotification(
+        title: String,
+        contentText: String,
+        progress: Int,
+        indeterminate: Boolean
+    ) = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+        .setSmallIcon(android.R.drawable.stat_sys_download)
+        .setContentTitle(title)
+        .setContentText(contentText)
+        .setProgress(100, progress, indeterminate)
+        .setOngoing(true)
+        .setOnlyAlertOnce(true)
+        .setSilent(true)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .build()
+
+    private fun buildFinalNotification(
+        title: String,
+        contentText: String,
+        isError: Boolean
+    ) = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
+        .setSmallIcon(
+            if (isError) android.R.drawable.stat_notify_error
+            else android.R.drawable.stat_sys_download_done
+        )
+        .setContentTitle(title)
+        .setContentText(contentText)
+        .setAutoCancel(true)
+        .setOngoing(false)
+        .setSilent(true)
+        .setPriority(NotificationCompat.PRIORITY_LOW)
+        .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
+        .build()
 
     private fun ensureChannel() {
         val nm = applicationContext.getSystemService(NotificationManager::class.java)
