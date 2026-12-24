@@ -56,8 +56,9 @@ class DownloadScheduler(
                 status = DownloadStatus.QUEUED,
                 progress = 0f,
                 etaSeconds = 0L,
-                title = if (task.category == VaultCategory.NSFW) "Private clip" else task.title,
-                errorMessage = null
+                title = if (task.category == VaultCategory.NSFW) "Private item" else task.title,
+                errorMessage = null,
+                errorLog = null
             )
             dispatchWork(task.id, task.url, task.category)
         }

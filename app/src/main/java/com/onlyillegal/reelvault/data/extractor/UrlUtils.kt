@@ -24,17 +24,52 @@ object UrlUtils {
             clean.endsWith(".webm") || clean.endsWith(".m4v")
     }
 
+    fun isDirectImageUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        return clean.endsWith(".jpg") || clean.endsWith(".jpeg") ||
+            clean.endsWith(".png") || clean.endsWith(".webp") ||
+            clean.endsWith(".gif") || clean.endsWith(".heic")
+    }
+
+    fun isInstagramUrl(url: String): Boolean {
+        val host = hostOf(url)
+        return host.contains("instagram.com") || host.contains("instagr.am")
+    }
+
+    fun isRedditUrl(url: String): Boolean {
+        val host = hostOf(url)
+        return host.contains("reddit.com") || host.contains("redd.it") || host.contains("v.redd.it")
+    }
+
+    fun isYouTubeUrl(url: String): Boolean {
+        val host = hostOf(url)
+        return host.contains("youtube.com") || host.contains("youtu.be")
+    }
+
+    fun inferExtensionFromUrl(url: String, defaultExt: String): String {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        val ext = clean.substringAfterLast('.', "")
+        return if (ext in setOf("mp4", "mov", "webm", "m4v", "mkv", "jpg", "jpeg", "png", "webp", "gif", "heic")) {
+            ext
+        } else {
+            defaultExt
+        }
+    }
+
     fun inferPlatform(url: String): String {
-        val host = runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
+        val host = hostOf(url)
         return when {
-            host.contains("reddit.com") || host.contains("redd.it") || host.contains("v.redd.it") -> "Reddit"
-            host.contains("instagram.com") || host.contains("instagr.am") -> "Instagram"
-            host.contains("youtube.com") || host.contains("youtu.be") -> "YouTube"
+            isRedditUrl(url) -> "Reddit"
+            isInstagramUrl(url) -> "Instagram"
+            isYouTubeUrl(url) -> "YouTube"
             host.contains("twitter.com") || host.contains("x.com") || host.contains("t.co") -> "X"
             host.contains("tiktok.com") -> "TikTok"
-            isDirectMediaUrl(url) -> "Direct"
+            isDirectMediaUrl(url) || isDirectImageUrl(url) -> "Direct"
             host.isNotBlank() -> host.removePrefix("www.").substringBefore('.').replaceFirstChar { it.uppercase() }
             else -> "Link"
         }
     }
+
+    private fun hostOf(url: String): String =
+        runCatching { URI(url).host?.lowercase().orEmpty() }.getOrDefault("")
 }

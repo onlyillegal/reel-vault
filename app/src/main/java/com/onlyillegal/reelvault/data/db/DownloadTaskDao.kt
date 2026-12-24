@@ -9,7 +9,7 @@ import kotlinx.coroutines.flow.Flow
 @Dao
 interface DownloadTaskDao {
 
-    @Query("SELECT * FROM download_tasks WHERE status != 'COMPLETED' ORDER BY createdAt DESC LIMIT 30")
+    @Query("SELECT * FROM download_tasks WHERE status != 'COMPLETED' ORDER BY createdAt DESC LIMIT 40")
     fun observeActiveAndFailed(): Flow<List<DownloadTaskEntity>>
 
     @Query("SELECT * FROM download_tasks WHERE id = :id LIMIT 1")
@@ -23,7 +23,9 @@ interface DownloadTaskDao {
         UPDATE download_tasks
         SET status = :status, progress = :progress, etaSeconds = :etaSeconds,
             title = CASE WHEN :title != '' THEN :title ELSE title END,
-            errorMessage = :errorMessage, updatedAt = :updatedAt
+            errorMessage = :errorMessage,
+            errorLog = :errorLog,
+            updatedAt = :updatedAt
         WHERE id = :id
         """
     )
@@ -34,6 +36,7 @@ interface DownloadTaskDao {
         etaSeconds: Long,
         title: String,
         errorMessage: String?,
+        errorLog: String? = null,
         updatedAt: Long = System.currentTimeMillis()
     )
 

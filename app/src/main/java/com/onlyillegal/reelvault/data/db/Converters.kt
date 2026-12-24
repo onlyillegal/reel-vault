@@ -11,6 +11,13 @@ class Converters {
         runCatching { VaultCategory.valueOf(value) }.getOrDefault(VaultCategory.SFW)
 
     @TypeConverter
+    fun fromMediaType(value: MediaType): String = value.name
+
+    @TypeConverter
+    fun toMediaType(value: String): MediaType =
+        runCatching { MediaType.valueOf(value) }.getOrDefault(MediaType.VIDEO)
+
+    @TypeConverter
     fun fromDownloadStatus(value: DownloadStatus): String = value.name
 
     @TypeConverter

@@ -16,6 +16,8 @@ import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.Immutable
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
@@ -32,9 +34,26 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 
+@Immutable
+data class GlassConfig(
+    val canvasColor: Color = VaultColors.PitchBlack,
+    val blurRadiusPx: Float = 24f,
+    val dockOpacity: Float = 0.85f,
+    val dockWidthPercent: Int = 80,
+    val highContrastBorders: Boolean = false
+) {
+    val defaultBorderColor: Color
+        get() = if (highContrastBorders) Color.White.copy(alpha = 0.24f) else VaultColors.GlassBorder
+
+    val specularBorderColor: Color
+        get() = if (highContrastBorders) Color.White.copy(alpha = 0.36f) else VaultColors.GlassBorderSpecular
+}
+
+val LocalGlassConfig = compositionLocalOf { GlassConfig() }
+
 /**
- * Apple Liquid Glass surface: renders a subtle RenderEffect-blurred translucent backdrop layer
- * on Android 12+ underneath crisp foreground content (so text/icons remain razor-sharp),
+ * Apple Liquid Glass surface: renders a RenderEffect-blurred translucent backdrop layer
+ * on Android 12+ underneath crisp foreground content (so text/icons stay razor-sharp),
  * topped with a delicate top-down specular sheen and crisp 1.dp hairline border.
  */
 @Composable
@@ -42,13 +61,17 @@ fun LiquidGlassSurface(
     modifier: Modifier = Modifier,
     shape: Shape = CircleShape,
     fillColor: Color = VaultColors.GlassFill,
-    borderColor: Color = VaultColors.GlassBorder,
+    borderColor: Color? = null,
     borderWidth: Dp = 1.dp,
-    blurRadiusPx: Float = 24f,
+    blurRadiusPx: Float? = null,
     specularAlpha: Float = 0.08f,
     contentAlignment: Alignment = Alignment.Center,
     content: @Composable BoxScope.() -> Unit
 ) {
+    val config = LocalGlassConfig.current
+    val resolvedBorder = borderColor ?: config.defaultBorderColor
+    val resolvedBlur = blurRadiusPx ?: config.blurRadiusPx
+
     val specularBrush = remember(specularAlpha) {
         Brush.verticalGradient(
             colors = listOf(
@@ -62,31 +85,28 @@ fun LiquidGlassSurface(
     Box(
         modifier = modifier
             .clip(shape)
-            .border(width = borderWidth, color = borderColor, shape = shape),
+            .border(width = borderWidth, color = resolvedBorder, shape = shape),
         contentAlignment = contentAlignment
     ) {
-        // Blurred frosted glass substrate (kept behind content so foreground never blurs)
         Box(
             modifier = Modifier
                 .matchParentSize()
                 .graphicsLayer {
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && blurRadiusPx > 0f) {
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && resolvedBlur > 0f) {
                         renderEffect = RenderEffect.createBlurEffect(
-                            blurRadiusPx,
-                            blurRadiusPx,
+                            resolvedBlur,
+                            resolvedBlur,
                             Shader.TileMode.CLAMP
                         ).asComposeRenderEffect()
                     }
                 }
                 .background(fillColor)
         )
-        // Subtle specular sheen layer
         Box(
             modifier = Modifier
                 .matchParentSize()
                 .background(specularBrush)
         )
-        // Crisp foreground content
         content()
     }
 }
@@ -97,7 +117,7 @@ fun LiquidGlassIconButton(
     modifier: Modifier = Modifier,
     size: Dp = 44.dp,
     fillColor: Color = VaultColors.GlassFill,
-    borderColor: Color = VaultColors.GlassBorder,
+    borderColor: Color? = null,
     haptic: Boolean = true,
     content: @Composable BoxScope.() -> Unit
 ) {

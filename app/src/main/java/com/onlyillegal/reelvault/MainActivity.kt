@@ -1,8 +1,10 @@
 package com.onlyillegal.reelvault
 
 import android.content.Intent
+import android.os.Build
 import android.os.Bundle
 import android.view.WindowManager
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.biometric.BiometricManager
@@ -19,6 +21,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
@@ -29,30 +32,46 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
 import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.onlyillegal.reelvault.data.db.MediaFilter
+import com.onlyillegal.reelvault.data.db.MediaType
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.data.prefs.VaultSettings
 import com.onlyillegal.reelvault.data.storage.StorageUsage
+import com.onlyillegal.reelvault.ui.components.GlassConfig
 import com.onlyillegal.reelvault.ui.components.LiquidGlassDock
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
+import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.components.NsfwConfirmDialog
 import com.onlyillegal.reelvault.ui.components.VaultTab
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.screens.AddScreen
-import com.onlyillegal.reelvault.ui.screens.SettingsSheet
+import com.onlyillegal.reelvault.ui.screens.PhotoViewerScreen
+import com.onlyillegal.reelvault.ui.screens.SettingsScreen
 import com.onlyillegal.reelvault.ui.screens.VaultFeedScreen
 import com.onlyillegal.reelvault.ui.screens.VaultGridScreen
 import com.onlyillegal.reelvault.ui.screens.WebViewCookieActivity
 import com.onlyillegal.reelvault.ui.theme.ReelVaultTheme
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+
+private sealed interface SectionViewMode {
+    data object Grid : SectionViewMode
+    data class VideoViewer(val startId: String) : SectionViewMode
+    data class PhotoViewer(val startId: String) : SectionViewMode
+}
 
 class MainActivity : FragmentActivity() {
 
@@ -76,22 +95,41 @@ class MainActivity : FragmentActivity() {
                 val scope = rememberCoroutineScope()
                 val lifecycleOwner = LocalLifecycleOwner.current
 
-                // Reactive data streams
-                val sfwReels by reelDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
-                val nsfwReels by reelDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
+                val sfwAll by reelDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
+                val nsfwAll by reelDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
                 val downloadTasks by taskDao.observeActiveAndFailed().collectAsState(emptyList())
                 val settings by prefs.settingsFlow.collectAsState(VaultSettings())
 
-                // Default Launch Screen MUST ALWAYS be the center Add tab on every cold launch
+                val sfwVideos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.VIDEO } }
+                val sfwPhotos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.PHOTO } }
+                val nsfwVideos = remember(nsfwAll) { nsfwAll.filter { it.mediaType == MediaType.VIDEO } }
+                val nsfwPhotos = remember(nsfwAll) { nsfwAll.filter { it.mediaType == MediaType.PHOTO } }
+
+                // Cold launch defaults to ADD (or SFW if user explicitly customized in Settings — never NSFW)
                 var activeTab by remember { mutableStateOf(VaultTab.ADD) }
+                var appliedInitialTab by remember { mutableStateOf(false) }
+
+                LaunchedEffect(Unit) {
+                    if (!appliedInitialTab) {
+                        val initial = prefs.settingsFlow.first()
+                        activeTab = if (initial.defaultLaunchTab == "SFW") VaultTab.SFW else VaultTab.ADD
+                        appliedInitialTab = true
+                    }
+                }
+
+                // Grid-first navigation modes for SFW & Locked sections
+                var sfwViewMode by remember { mutableStateOf<SectionViewMode>(SectionViewMode.Grid) }
+                var nsfwViewMode by remember { mutableStateOf<SectionViewMode>(SectionViewMode.Grid) }
+                var sfwFilter by remember { mutableStateOf(MediaFilter.ALL) }
+                var nsfwFilter by remember { mutableStateOf(MediaFilter.ALL) }
+                var isFullscreen by remember { mutableStateOf(false) }
+
+                // Locked section gate state
                 var isNsfwUnlocked by remember { mutableStateOf(false) }
                 var showNsfwConfirm by remember { mutableStateOf(false) }
                 var nsfwExportConfirmOpen by remember { mutableStateOf(false) }
 
-                var sfwGridMode by remember { mutableStateOf(false) }
-                var nsfwGridMode by remember { mutableStateOf(false) }
-
-                var showSettings by remember { mutableStateOf(false) }
+                // Settings & extractor status
                 var storageUsage by remember { mutableStateOf<StorageUsage?>(null) }
                 var hasCookies by remember { mutableStateOf(storage.hasCookies()) }
                 var isUpdatingExtractor by remember { mutableStateOf(false) }
@@ -100,29 +138,54 @@ class MainActivity : FragmentActivity() {
                 var isMuted by remember { mutableStateOf(settings.startMuted) }
                 var toastMessage by remember { mutableStateOf<String?>(null) }
 
-                // Independent pager states for SFW and NSFW feeds
-                val sfwPagerState = rememberPagerState(pageCount = { sfwReels.size.coerceAtLeast(1) })
-                val nsfwPagerState = rememberPagerState(pageCount = { nsfwReels.size.coerceAtLeast(1) })
+                // Independent video pagers for SFW & NSFW
+                val sfwPagerState = rememberPagerState(pageCount = { sfwVideos.size.coerceAtLeast(1) })
+                val nsfwPagerState = rememberPagerState(pageCount = { nsfwVideos.size.coerceAtLeast(1) })
 
-                // Clamp pager indices if items are removed
-                LaunchedEffect(sfwReels.size) {
-                    if (sfwReels.isNotEmpty() && sfwPagerState.currentPage >= sfwReels.size) {
-                        sfwPagerState.scrollToPage(sfwReels.lastIndex)
+                LaunchedEffect(sfwVideos.size) {
+                    if (sfwVideos.isNotEmpty() && sfwPagerState.currentPage >= sfwVideos.size) {
+                        sfwPagerState.scrollToPage(sfwVideos.lastIndex)
                     }
                 }
-                LaunchedEffect(nsfwReels.size) {
-                    if (nsfwReels.isNotEmpty() && nsfwPagerState.currentPage >= nsfwReels.size) {
-                        nsfwPagerState.scrollToPage(nsfwReels.lastIndex)
+                LaunchedEffect(nsfwVideos.size) {
+                    if (nsfwVideos.isNotEmpty() && nsfwPagerState.currentPage >= nsfwVideos.size) {
+                        nsfwPagerState.scrollToPage(nsfwVideos.lastIndex)
                     }
                 }
 
-                // Sync initial mute setting when DataStore loads
                 LaunchedEffect(settings.startMuted) {
                     isMuted = settings.startMuted
                 }
 
-                // Dynamic FLAG_SECURE hardening whenever NSFW confirmation, feed, grid, or export prompt is active
-                val secureRequired = showNsfwConfirm || activeTab == VaultTab.NSFW || nsfwExportConfirmOpen
+                // Toggle system bars cleanly when entering/exiting Full-Screen viewer mode
+                val inAnyViewer = (activeTab == VaultTab.SFW && sfwViewMode !is SectionViewMode.Grid) ||
+                    (activeTab == VaultTab.NSFW && isNsfwUnlocked && nsfwViewMode !is SectionViewMode.Grid)
+                LaunchedEffect(inAnyViewer) {
+                    if (!inAnyViewer && isFullscreen) isFullscreen = false
+                }
+                LaunchedEffect(isFullscreen) {
+                    val controller = WindowCompat.getInsetsController(window, window.decorView)
+                    if (isFullscreen) {
+                        controller.systemBarsBehavior =
+                            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+                        controller.hide(WindowInsetsCompat.Type.systemBars())
+                    } else {
+                        controller.show(WindowInsetsCompat.Type.systemBars())
+                    }
+                }
+
+                // Handle system Back cleanly inside video/photo viewers -> return to grid first
+                BackHandler(enabled = inAnyViewer) {
+                    isFullscreen = false
+                    if (activeTab == VaultTab.SFW) sfwViewMode = SectionViewMode.Grid
+                    if (activeTab == VaultTab.NSFW) nsfwViewMode = SectionViewMode.Grid
+                }
+
+                // Dynamic FLAG_SECURE hardening
+                val secureRequired = settings.alwaysSecureWindow ||
+                    showNsfwConfirm ||
+                    activeTab == VaultTab.NSFW ||
+                    nsfwExportConfirmOpen
                 LaunchedEffect(secureRequired) {
                     if (secureRequired) {
                         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)
@@ -131,17 +194,21 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Auto-lock NSFW & pause player whenever app goes to background (ON_STOP)
-                DisposableEffect(lifecycleOwner) {
+                // Auto-lock locked section & pause playback on ON_STOP
+                DisposableEffect(lifecycleOwner, settings.autoLockOnStop) {
                     val observer = LifecycleEventObserver { _, event ->
                         when (event) {
                             Lifecycle.Event.ON_STOP -> {
                                 pooledPlayer.pause()
-                                showNsfwConfirm = false
-                                nsfwExportConfirmOpen = false
-                                isNsfwUnlocked = false
-                                if (activeTab == VaultTab.NSFW) {
-                                    activeTab = VaultTab.ADD
+                                if (settings.autoLockOnStop) {
+                                    showNsfwConfirm = false
+                                    nsfwExportConfirmOpen = false
+                                    isNsfwUnlocked = false
+                                    nsfwViewMode = SectionViewMode.Grid
+                                    isFullscreen = false
+                                    if (activeTab == VaultTab.NSFW) {
+                                        activeTab = VaultTab.ADD
+                                    }
                                 }
                             }
                             Lifecycle.Event.ON_RESUME -> {
@@ -154,17 +221,15 @@ class MainActivity : FragmentActivity() {
                     onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
                 }
 
-                // Auto-dismiss quiet glass toast pill
                 LaunchedEffect(toastMessage) {
                     if (toastMessage != null) {
-                        delay(2000L)
+                        delay(2200L)
                         toastMessage = null
                     }
                 }
 
-                // Refresh storage breakdown when Settings opens
-                LaunchedEffect(showSettings) {
-                    if (showSettings) {
+                LaunchedEffect(activeTab) {
+                    if (activeTab == VaultTab.SETTINGS) {
                         storageUsage = storage.calculateStorageUsage()
                         hasCookies = storage.hasCookies()
                     }
@@ -174,13 +239,26 @@ class MainActivity : FragmentActivity() {
                     toastMessage = msg
                 }
 
-                fun saveReelToGallery(reel: ReelEntity) {
+                fun saveItemToGallery(entity: ReelEntity) {
                     scope.launch {
-                        val res = storage.exportVideoToGallery(reel)
-                        res.fold(
+                        storage.exportMediaToGallery(entity).fold(
+                            onSuccess = { count ->
+                                reelDao.setSavedToGallery(entity.id, true)
+                                val dest = if (entity.mediaType == MediaType.VIDEO) "Movies/ReelVault"
+                                else "Pictures/ReelVault"
+                                showToast(if (count > 1) "Saved $count originals to $dest" else "Saved original to $dest")
+                            },
+                            onFailure = { showToast(it.message ?: "Export failed") }
+                        )
+                    }
+                }
+
+                fun saveSinglePhotoSlide(entity: ReelEntity, slidePath: String) {
+                    scope.launch {
+                        storage.exportSinglePhotoToGallery(entity, slidePath).fold(
                             onSuccess = {
-                                reelDao.setSavedToGallery(reel.id, true)
-                                showToast("Saved to Movies/ReelVault")
+                                reelDao.setSavedToGallery(entity.id, true)
+                                showToast("Saved original to Pictures/ReelVault")
                             },
                             onFailure = { showToast(it.message ?: "Export failed") }
                         )
@@ -189,41 +267,55 @@ class MainActivity : FragmentActivity() {
 
                 fun batchSaveToGallery(items: List<ReelEntity>) {
                     scope.launch {
-                        var saved = 0
-                        for (reel in items) {
-                            if (storage.exportVideoToGallery(reel).isSuccess) {
-                                reelDao.setSavedToGallery(reel.id, true)
-                                saved++
+                        var total = 0
+                        for (item in items) {
+                            storage.exportMediaToGallery(item).onSuccess { count ->
+                                reelDao.setSavedToGallery(item.id, true)
+                                total += count
                             }
                         }
-                        showToast("Saved $saved to Gallery")
+                        showToast("Saved $total original file(s)")
                     }
                 }
 
-                fun moveReelCategory(reel: ReelEntity) {
+                fun moveItemCategory(entity: ReelEntity) {
                     scope.launch {
-                        val target = reel.category.opposite()
-                        val (newVideo, newThumb) = storage.moveClipFiles(reel, target)
-                        reelDao.moveCategory(reel.id, target, newVideo, newThumb)
-                        showToast(if (target == VaultCategory.NSFW) "Moved to Private" else "Moved to Vault")
+                        val target = entity.category.opposite()
+                        val (newPrimary, newThumb, newCarousel) = storage.moveClipFiles(entity, target)
+                        reelDao.moveCategory(entity.id, target, newPrimary, newThumb, newCarousel)
+                        if (activeTab == VaultTab.SFW && sfwViewMode !is SectionViewMode.Grid) {
+                            sfwViewMode = SectionViewMode.Grid
+                        }
+                        if (activeTab == VaultTab.NSFW && nsfwViewMode !is SectionViewMode.Grid) {
+                            nsfwViewMode = SectionViewMode.Grid
+                        }
+                        showToast(if (target == VaultCategory.NSFW) "Moved to Locked" else "Moved to SFW")
                     }
                 }
 
                 fun batchMoveCategory(items: List<ReelEntity>) {
                     scope.launch {
-                        items.forEach { reel ->
-                            val target = reel.category.opposite()
-                            val (newVideo, newThumb) = storage.moveClipFiles(reel, target)
-                            reelDao.moveCategory(reel.id, target, newVideo, newThumb)
+                        items.forEach { entity ->
+                            val target = entity.category.opposite()
+                            val (newPrimary, newThumb, newCarousel) = storage.moveClipFiles(entity, target)
+                            reelDao.moveCategory(entity.id, target, newPrimary, newThumb, newCarousel)
                         }
-                        showToast("Moved ${items.size} clips")
+                        showToast("Moved ${items.size} items")
                     }
                 }
 
-                fun deleteReel(reel: ReelEntity) {
+                fun deleteItem(entity: ReelEntity) {
                     scope.launch {
-                        storage.deleteClipFiles(reel)
-                        reelDao.delete(reel)
+                        storage.deleteClipFiles(entity)
+                        reelDao.delete(entity)
+                        if (entity.mediaType == MediaType.PHOTO) {
+                            if (activeTab == VaultTab.SFW && sfwPhotos.size <= 1) {
+                                sfwViewMode = SectionViewMode.Grid
+                            }
+                            if (activeTab == VaultTab.NSFW && nsfwPhotos.size <= 1) {
+                                nsfwViewMode = SectionViewMode.Grid
+                            }
+                        }
                         showToast("Deleted")
                     }
                 }
@@ -232,30 +324,30 @@ class MainActivity : FragmentActivity() {
                     scope.launch {
                         items.forEach { storage.deleteClipFiles(it) }
                         reelDao.deleteByIds(items.map { it.id })
-                        showToast("Deleted ${items.size} clips")
+                        showToast("Deleted ${items.size} items")
                     }
                 }
 
-                fun exportAndRemove(reel: ReelEntity) {
+                fun exportAndRemove(entity: ReelEntity) {
                     scope.launch {
-                        val res = storage.exportVideoToGallery(reel)
-                        res.fold(
+                        storage.exportMediaToGallery(entity).fold(
                             onSuccess = {
-                                storage.deleteClipFiles(reel)
-                                reelDao.delete(reel)
-                                showToast("Exported & removed from vault")
+                                storage.deleteClipFiles(entity)
+                                reelDao.delete(entity)
+                                showToast("Exported original & removed from vault")
                             },
                             onFailure = { showToast(it.message ?: "Export failed") }
                         )
                     }
                 }
 
-                fun enterNsfwAfterGate() {
+                fun enterLockedAfterGate() {
                     if (settings.biometricEnabled) {
-                        authenticateBiometricOrPin(
+                        authenticateFingerprintOrCredential(
                             onSuccess = {
                                 showNsfwConfirm = false
                                 isNsfwUnlocked = true
+                                nsfwViewMode = SectionViewMode.Grid
                                 activeTab = VaultTab.NSFW
                             },
                             onError = { msg ->
@@ -266,335 +358,465 @@ class MainActivity : FragmentActivity() {
                     } else {
                         showNsfwConfirm = false
                         isNsfwUnlocked = true
+                        nsfwViewMode = SectionViewMode.Grid
                         activeTab = VaultTab.NSFW
                     }
                 }
 
-                // Pause playback whenever not inside an active feed screen
-                LaunchedEffect(activeTab, sfwGridMode, nsfwGridMode) {
-                    val inFeed = (activeTab == VaultTab.SFW && !sfwGridMode) ||
-                        (activeTab == VaultTab.NSFW && !nsfwGridMode && isNsfwUnlocked)
-                    if (!inFeed) {
-                        pooledPlayer.pause()
-                    }
+                // Pause video playback whenever not inside an active VideoViewer
+                val inVideoViewer = (activeTab == VaultTab.SFW && sfwViewMode is SectionViewMode.VideoViewer) ||
+                    (activeTab == VaultTab.NSFW && isNsfwUnlocked && nsfwViewMode is SectionViewMode.VideoViewer)
+                LaunchedEffect(inVideoViewer) {
+                    if (!inVideoViewer) pooledPlayer.pause()
                 }
 
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(VaultColors.PitchBlack)
+                val glassConfig = remember(
+                    settings.pureBlackAmoled,
+                    settings.glassBlurRadius,
+                    settings.dockOpacity,
+                    settings.dockWidthPercent,
+                    settings.highContrastBorders
                 ) {
-                    when (activeTab) {
-                        VaultTab.ADD -> {
-                            AddScreen(
-                                tasks = downloadTasks,
-                                onEnqueue = { url, category -> scheduler.enqueue(url, category) },
-                                onRetry = { scheduler.retry(it) },
-                                onDismiss = { scheduler.cancel(it) },
-                                onOpenSettings = { showSettings = true },
-                                onShowMessage = ::showToast
-                            )
-                        }
+                    GlassConfig(
+                        canvasColor = if (settings.pureBlackAmoled) VaultColors.PitchBlack else Color(0xFF0A0A0C),
+                        blurRadiusPx = settings.glassBlurRadius,
+                        dockOpacity = settings.dockOpacity,
+                        dockWidthPercent = settings.dockWidthPercent,
+                        highContrastBorders = settings.highContrastBorders
+                    )
+                }
 
-                        VaultTab.SFW -> {
-                            if (sfwGridMode) {
-                                VaultGridScreen(
-                                    category = VaultCategory.SFW,
-                                    reels = sfwReels,
-                                    onSelectClip = { index ->
-                                        sfwGridMode = false
-                                        scope.launch { sfwPagerState.scrollToPage(index) }
-                                    },
-                                    onSwitchToFeed = { sfwGridMode = false },
-                                    onBatchSaveToGallery = ::batchSaveToGallery,
-                                    onBatchMoveCategory = ::batchMoveCategory,
-                                    onBatchDelete = ::batchDelete,
-                                    onNsfwExportConfirmChange = {}
-                                )
-                            } else {
-                                VaultFeedScreen(
-                                    category = VaultCategory.SFW,
-                                    reels = sfwReels,
-                                    pagerState = sfwPagerState,
-                                    player = pooledPlayer,
-                                    isMuted = isMuted,
-                                    autoNext = settings.autoNext,
-                                    isActiveScreen = activeTab == VaultTab.SFW && !sfwGridMode,
-                                    onToggleMute = {
-                                        isMuted = !isMuted
-                                        pooledPlayer.setMuted(isMuted)
-                                    },
-                                    onToggleAutoNext = {
-                                        scope.launch { prefs.setAutoNext(!settings.autoNext) }
-                                    },
-                                    onOpenGrid = { sfwGridMode = true },
-                                    onToggleFavorite = { reel ->
-                                        scope.launch { reelDao.setFavorite(reel.id, !reel.isFavorite) }
-                                    },
-                                    onSaveToGallery = ::saveReelToGallery,
-                                    onMoveCategory = ::moveReelCategory,
-                                    onSaveFramePng = { reel, pos ->
-                                        scope.launch {
-                                            storage.saveCurrentFramePng(reel, pos).fold(
-                                                onSuccess = { showToast("Frame saved to Pictures/ReelVault") },
-                                                onFailure = { showToast(it.message ?: "Frame export failed") }
-                                            )
-                                        }
-                                    },
-                                    onExtractAudioM4a = { reel ->
-                                        scope.launch {
-                                            storage.extractAudioM4a(reel).fold(
-                                                onSuccess = { showToast("Audio saved to Music/ReelVault") },
-                                                onFailure = { showToast(it.message ?: "Audio export failed") }
-                                            )
-                                        }
-                                    },
-                                    onExportAndRemove = ::exportAndRemove,
-                                    onDelete = ::deleteReel,
-                                    onMarkWatched = { reel ->
-                                        if (!reel.isWatched) {
-                                            scope.launch { reelDao.markWatched(reel.id) }
-                                        }
-                                    },
-                                    onNsfwExportConfirmChange = {}
+                CompositionLocalProvider(LocalGlassConfig provides glassConfig) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(glassConfig.canvasColor)
+                    ) {
+                        when (activeTab) {
+                            VaultTab.ADD -> {
+                                AddScreen(
+                                    tasks = downloadTasks,
+                                    onEnqueue = { url, category -> scheduler.enqueue(url, category) },
+                                    onRetry = { scheduler.retry(it) },
+                                    onDismiss = { scheduler.cancel(it) },
+                                    onShowMessage = ::showToast
                                 )
                             }
-                        }
 
-                        VaultTab.NSFW -> {
-                            if (isNsfwUnlocked) {
-                                if (nsfwGridMode) {
-                                    VaultGridScreen(
-                                        category = VaultCategory.NSFW,
-                                        reels = nsfwReels,
-                                        onSelectClip = { index ->
-                                            nsfwGridMode = false
-                                            scope.launch { nsfwPagerState.scrollToPage(index) }
-                                        },
-                                        onSwitchToFeed = { nsfwGridMode = false },
-                                        onBatchSaveToGallery = ::batchSaveToGallery,
-                                        onBatchMoveCategory = ::batchMoveCategory,
-                                        onBatchDelete = ::batchDelete,
-                                        onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
-                                    )
-                                } else {
-                                    VaultFeedScreen(
-                                        category = VaultCategory.NSFW,
-                                        reels = nsfwReels,
-                                        pagerState = nsfwPagerState,
-                                        player = pooledPlayer,
-                                        isMuted = isMuted,
-                                        autoNext = settings.autoNext,
-                                        isActiveScreen = activeTab == VaultTab.NSFW && !nsfwGridMode,
-                                        onToggleMute = {
-                                            isMuted = !isMuted
-                                            pooledPlayer.setMuted(isMuted)
-                                        },
-                                        onToggleAutoNext = {
-                                            scope.launch { prefs.setAutoNext(!settings.autoNext) }
-                                        },
-                                        onOpenGrid = { nsfwGridMode = true },
-                                        onToggleFavorite = { reel ->
-                                            scope.launch { reelDao.setFavorite(reel.id, !reel.isFavorite) }
-                                        },
-                                        onSaveToGallery = ::saveReelToGallery,
-                                        onMoveCategory = ::moveReelCategory,
-                                        onSaveFramePng = { reel, pos ->
-                                            scope.launch {
-                                                storage.saveCurrentFramePng(reel, pos).fold(
-                                                    onSuccess = { showToast("Frame saved to Pictures/ReelVault") },
-                                                    onFailure = { showToast(it.message ?: "Frame export failed") }
-                                                )
-                                            }
-                                        },
-                                        onExtractAudioM4a = { reel ->
-                                            scope.launch {
-                                                storage.extractAudioM4a(reel).fold(
-                                                    onSuccess = { showToast("Audio saved to Music/ReelVault") },
-                                                    onFailure = { showToast(it.message ?: "Audio export failed") }
-                                                )
-                                            }
-                                        },
-                                        onExportAndRemove = ::exportAndRemove,
-                                        onDelete = ::deleteReel,
-                                        onMarkWatched = { reel ->
-                                            if (!reel.isWatched) {
-                                                scope.launch { reelDao.markWatched(reel.id) }
-                                            }
-                                        },
-                                        onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
-                                    )
+                            VaultTab.SFW -> {
+                                when (val mode = sfwViewMode) {
+                                    is SectionViewMode.Grid -> {
+                                        VaultGridScreen(
+                                            category = VaultCategory.SFW,
+                                            allItems = sfwAll,
+                                            columns = settings.gridColumns,
+                                            showBadges = settings.showGridBadges,
+                                            activeFilter = sfwFilter,
+                                            onFilterChange = { sfwFilter = it },
+                                            onOpenItem = { item ->
+                                                isFullscreen = false
+                                                if (item.mediaType == MediaType.VIDEO) {
+                                                    val idx = sfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                    sfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                    scope.launch { sfwPagerState.scrollToPage(idx) }
+                                                } else {
+                                                    sfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                }
+                                            },
+                                            onBatchSaveToGallery = ::batchSaveToGallery,
+                                            onBatchMoveCategory = ::batchMoveCategory,
+                                            onBatchDelete = ::batchDelete,
+                                            onNsfwExportConfirmChange = {}
+                                        )
+                                    }
+
+                                    is SectionViewMode.VideoViewer -> {
+                                        VaultFeedScreen(
+                                            category = VaultCategory.SFW,
+                                            reels = sfwVideos,
+                                            pagerState = sfwPagerState,
+                                            player = pooledPlayer,
+                                            isMuted = isMuted,
+                                            autoNext = settings.autoNext,
+                                            isFullscreen = isFullscreen,
+                                            pinchToZoomEnabled = settings.pinchToZoomEnabled,
+                                            holdRight2xEnabled = settings.holdRight2xEnabled,
+                                            doubleTapFavoriteEnabled = settings.doubleTapFavoriteEnabled,
+                                            tapToMuteEnabled = settings.tapToMuteEnabled,
+                                            isActiveScreen = true,
+                                            onToggleFullscreen = { isFullscreen = !isFullscreen },
+                                            onToggleMute = {
+                                                isMuted = !isMuted
+                                                pooledPlayer.setMuted(isMuted)
+                                            },
+                                            onToggleAutoNext = {
+                                                scope.launch { prefs.setAutoNext(!settings.autoNext) }
+                                            },
+                                            onBackToGrid = {
+                                                isFullscreen = false
+                                                sfwViewMode = SectionViewMode.Grid
+                                            },
+                                            onToggleFavorite = { reel ->
+                                                scope.launch { reelDao.setFavorite(reel.id, !reel.isFavorite) }
+                                            },
+                                            onSaveToGallery = ::saveItemToGallery,
+                                            onMoveCategory = ::moveItemCategory,
+                                            onSaveFramePng = { reel, pos ->
+                                                scope.launch {
+                                                    storage.saveCurrentFramePng(reel, pos).fold(
+                                                        onSuccess = { showToast("Frame saved to Pictures/ReelVault") },
+                                                        onFailure = { showToast(it.message ?: "Frame export failed") }
+                                                    )
+                                                }
+                                            },
+                                            onExtractAudioM4a = { reel ->
+                                                scope.launch {
+                                                    storage.extractAudioM4a(reel).fold(
+                                                        onSuccess = { showToast("Audio saved to Music/ReelVault") },
+                                                        onFailure = { showToast(it.message ?: "Audio export failed") }
+                                                    )
+                                                }
+                                            },
+                                            onExportAndRemove = ::exportAndRemove,
+                                            onDelete = ::deleteItem,
+                                            onMarkWatched = { reel ->
+                                                if (!reel.isWatched) {
+                                                    scope.launch { reelDao.markWatched(reel.id) }
+                                                }
+                                            },
+                                            onNsfwExportConfirmChange = {}
+                                        )
+                                    }
+
+                                    is SectionViewMode.PhotoViewer -> {
+                                        PhotoViewerScreen(
+                                            category = VaultCategory.SFW,
+                                            photos = sfwPhotos,
+                                            initialEntityId = mode.startId,
+                                            pinchToZoomEnabled = settings.pinchToZoomEnabled,
+                                            isFullscreen = isFullscreen,
+                                            onToggleFullscreen = { isFullscreen = !isFullscreen },
+                                            onBack = {
+                                                isFullscreen = false
+                                                sfwViewMode = SectionViewMode.Grid
+                                            },
+                                            onSaveSlideToGallery = ::saveSinglePhotoSlide,
+                                            onMoveCategory = ::moveItemCategory,
+                                            onDelete = ::deleteItem,
+                                            onNsfwExportConfirmChange = {}
+                                        )
+                                    }
                                 }
                             }
-                        }
-                    }
 
-                    // Floating Liquid Glass Dock (3 icons, zero text labels)
-                    LiquidGlassDock(
-                        activeTab = activeTab,
-                        onSfwTap = {
-                            activeTab = VaultTab.SFW
-                        },
-                        onSfwDoubleTap = {
-                            if (activeTab == VaultTab.SFW) {
-                                sfwGridMode = !sfwGridMode
-                            } else {
-                                activeTab = VaultTab.SFW
+                            VaultTab.NSFW -> {
+                                if (isNsfwUnlocked) {
+                                    when (val mode = nsfwViewMode) {
+                                        is SectionViewMode.Grid -> {
+                                            VaultGridScreen(
+                                                category = VaultCategory.NSFW,
+                                                allItems = nsfwAll,
+                                                columns = settings.gridColumns,
+                                                showBadges = settings.showGridBadges,
+                                                activeFilter = nsfwFilter,
+                                                onFilterChange = { nsfwFilter = it },
+                                                onOpenItem = { item ->
+                                                    isFullscreen = false
+                                                    if (item.mediaType == MediaType.VIDEO) {
+                                                        val idx = nsfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                        nsfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                        scope.launch { nsfwPagerState.scrollToPage(idx) }
+                                                    } else {
+                                                        nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                    }
+                                                },
+                                                onBatchSaveToGallery = ::batchSaveToGallery,
+                                                onBatchMoveCategory = ::batchMoveCategory,
+                                                onBatchDelete = ::batchDelete,
+                                                onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
+                                            )
+                                        }
+
+                                        is SectionViewMode.VideoViewer -> {
+                                            VaultFeedScreen(
+                                                category = VaultCategory.NSFW,
+                                                reels = nsfwVideos,
+                                                pagerState = nsfwPagerState,
+                                                player = pooledPlayer,
+                                                isMuted = isMuted,
+                                                autoNext = settings.autoNext,
+                                                isFullscreen = isFullscreen,
+                                                pinchToZoomEnabled = settings.pinchToZoomEnabled,
+                                                holdRight2xEnabled = settings.holdRight2xEnabled,
+                                                doubleTapFavoriteEnabled = settings.doubleTapFavoriteEnabled,
+                                                tapToMuteEnabled = settings.tapToMuteEnabled,
+                                                isActiveScreen = true,
+                                                onToggleFullscreen = { isFullscreen = !isFullscreen },
+                                                onToggleMute = {
+                                                    isMuted = !isMuted
+                                                    pooledPlayer.setMuted(isMuted)
+                                                },
+                                                onToggleAutoNext = {
+                                                    scope.launch { prefs.setAutoNext(!settings.autoNext) }
+                                                },
+                                                onBackToGrid = {
+                                                    isFullscreen = false
+                                                    nsfwViewMode = SectionViewMode.Grid
+                                                },
+                                                onToggleFavorite = { reel ->
+                                                    scope.launch { reelDao.setFavorite(reel.id, !reel.isFavorite) }
+                                                },
+                                                onSaveToGallery = ::saveItemToGallery,
+                                                onMoveCategory = ::moveItemCategory,
+                                                onSaveFramePng = { reel, pos ->
+                                                    scope.launch {
+                                                        storage.saveCurrentFramePng(reel, pos).fold(
+                                                            onSuccess = { showToast("Frame saved to Pictures/ReelVault") },
+                                                            onFailure = { showToast(it.message ?: "Frame export failed") }
+                                                        )
+                                                    }
+                                                },
+                                                onExtractAudioM4a = { reel ->
+                                                    scope.launch {
+                                                        storage.extractAudioM4a(reel).fold(
+                                                            onSuccess = { showToast("Audio saved to Music/ReelVault") },
+                                                            onFailure = { showToast(it.message ?: "Audio export failed") }
+                                                        )
+                                                    }
+                                                },
+                                                onExportAndRemove = ::exportAndRemove,
+                                                onDelete = ::deleteItem,
+                                                onMarkWatched = { reel ->
+                                                    if (!reel.isWatched) {
+                                                        scope.launch { reelDao.markWatched(reel.id) }
+                                                    }
+                                                },
+                                                onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
+                                            )
+                                        }
+
+                                        is SectionViewMode.PhotoViewer -> {
+                                            PhotoViewerScreen(
+                                                category = VaultCategory.NSFW,
+                                                photos = nsfwPhotos,
+                                                initialEntityId = mode.startId,
+                                                pinchToZoomEnabled = settings.pinchToZoomEnabled,
+                                                isFullscreen = isFullscreen,
+                                                onToggleFullscreen = { isFullscreen = !isFullscreen },
+                                                onBack = {
+                                                    isFullscreen = false
+                                                    nsfwViewMode = SectionViewMode.Grid
+                                                },
+                                                onSaveSlideToGallery = ::saveSinglePhotoSlide,
+                                                onMoveCategory = ::moveItemCategory,
+                                                onDelete = ::deleteItem,
+                                                onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
+                                            )
+                                        }
+                                    }
+                                }
                             }
-                        },
-                        onAddTap = {
-                            activeTab = VaultTab.ADD
-                        },
-                        onNsfwTap = {
-                            if (activeTab != VaultTab.NSFW || !isNsfwUnlocked) {
-                                showNsfwConfirm = true
-                            }
-                        },
-                        onNsfwDoubleTap = {
-                            if (activeTab == VaultTab.NSFW && isNsfwUnlocked) {
-                                nsfwGridMode = !nsfwGridMode
-                            } else {
-                                showNsfwConfirm = true
-                            }
-                        },
-                        modifier = Modifier.align(Alignment.BottomCenter)
-                    )
 
-                    // Discreet Liquid Glass toast pill
-                    AnimatedVisibility(
-                        visible = toastMessage != null,
-                        enter = fadeIn(),
-                        exit = fadeOut(),
-                        modifier = Modifier
-                            .align(Alignment.BottomCenter)
-                            .navigationBarsPadding()
-                            .padding(bottom = 96.dp)
-                    ) {
-                        LiquidGlassSurface(
-                            shape = RoundedCornerShape(20.dp),
-                            fillColor = VaultColors.GlassFillStrong,
-                            borderColor = VaultColors.GlassBorderSpecular
-                        ) {
-                            Text(
-                                text = toastMessage.orEmpty(),
-                                style = MaterialTheme.typography.labelMedium,
-                                color = VaultColors.TextPrimary,
-                                modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
-                            )
-                        }
-                    }
-                }
-
-                // Mandatory NSFW Confirmation Gate
-                if (showNsfwConfirm) {
-                    NsfwConfirmDialog(
-                        biometricRequired = settings.biometricEnabled,
-                        onCancel = { showNsfwConfirm = false },
-                        onConfirm = ::enterNsfwAfterGate
-                    )
-                }
-
-                // Settings Modal Sheet
-                if (showSettings) {
-                    SettingsSheet(
-                        settings = settings,
-                        storageUsage = storageUsage,
-                        hasCookies = hasCookies,
-                        isUpdatingExtractor = isUpdatingExtractor,
-                        extractorStatus = extractorStatus,
-                        onDismiss = { showSettings = false },
-                        onUpdateExtractor = {
-                            isUpdatingExtractor = true
-                            extractorStatus = "Updating nightly yt-dlp..."
-                            scope.launch {
-                                val res = app.extractor.updateExtractor()
-                                isUpdatingExtractor = false
-                                res.fold(
-                                    onSuccess = { status ->
-                                        extractorStatus = status
-                                        val v = app.extractor.currentVersion() ?: "nightly"
-                                        prefs.recordExtractorUpdate(v)
-                                        showToast(status)
+                            VaultTab.SETTINGS -> {
+                                SettingsScreen(
+                                    settings = settings,
+                                    storageUsage = storageUsage,
+                                    hasCookies = hasCookies,
+                                    isUpdatingExtractor = isUpdatingExtractor,
+                                    extractorStatus = extractorStatus,
+                                    onUpdateExtractor = {
+                                        isUpdatingExtractor = true
+                                        extractorStatus = "Updating yt-dlp nightly..."
+                                        scope.launch {
+                                            val res = app.extractor.updateExtractor()
+                                            isUpdatingExtractor = false
+                                            res.fold(
+                                                onSuccess = { status ->
+                                                    extractorStatus = status
+                                                    prefs.recordExtractorUpdate(app.extractor.currentVersion() ?: "nightly")
+                                                    showToast(status)
+                                                },
+                                                onFailure = { err ->
+                                                    extractorStatus = "Update failed"
+                                                    showToast(err.message ?: "Extractor update failed")
+                                                }
+                                            )
+                                        }
                                     },
-                                    onFailure = { err ->
-                                        extractorStatus = "Update failed"
-                                        showToast(err.message ?: "Extractor update failed")
+                                    onResetBinariesAndUpdate = {
+                                        isUpdatingExtractor = true
+                                        extractorStatus = "Clearing stale binary & fetching nightly..."
+                                        scope.launch {
+                                            val res = app.extractor.resetBinariesAndUpdate()
+                                            isUpdatingExtractor = false
+                                            res.fold(
+                                                onSuccess = { status ->
+                                                    extractorStatus = status
+                                                    prefs.recordExtractorUpdate(app.extractor.currentVersion() ?: "nightly")
+                                                    showToast(status)
+                                                },
+                                                onFailure = { err ->
+                                                    extractorStatus = "Reset failed"
+                                                    showToast(err.message ?: "Binary reset failed")
+                                                }
+                                            )
+                                        }
+                                    },
+                                    onOpenCookieLogin = {
+                                        startActivity(Intent(this@MainActivity, WebViewCookieActivity::class.java))
+                                    },
+                                    onImportRawCookies = { raw ->
+                                        storage.saveCookies(raw.trim() + "\n")
+                                        hasCookies = storage.hasCookies()
+                                        showToast("Cookies imported locally")
+                                    },
+                                    onClearCookies = {
+                                        storage.clearCookies()
+                                        hasCookies = false
+                                        showToast("Cookies cleared")
+                                    },
+                                    onSetPureBlackAmoled = { scope.launch { prefs.setPureBlackAmoled(it) } },
+                                    onSetHighContrastBorders = { scope.launch { prefs.setHighContrastBorders(it) } },
+                                    onSetGlassBlurRadius = { scope.launch { prefs.setGlassBlurRadius(it) } },
+                                    onSetDockOpacity = { scope.launch { prefs.setDockOpacity(it) } },
+                                    onSetDockWidthPercent = { scope.launch { prefs.setDockWidthPercent(it) } },
+                                    onSetDefaultLaunchTab = { scope.launch { prefs.setDefaultLaunchTab(it) } },
+                                    onSetGridColumns = { scope.launch { prefs.setGridColumns(it) } },
+                                    onSetShowGridBadges = { scope.launch { prefs.setShowGridBadges(it) } },
+                                    onSetAutoNext = { scope.launch { prefs.setAutoNext(it) } },
+                                    onSetStartMuted = { scope.launch { prefs.setStartMuted(it) } },
+                                    onSetPinchToZoom = { scope.launch { prefs.setPinchToZoomEnabled(it) } },
+                                    onSetHoldRight2x = { scope.launch { prefs.setHoldRight2xEnabled(it) } },
+                                    onSetDoubleTapFavorite = { scope.launch { prefs.setDoubleTapFavoriteEnabled(it) } },
+                                    onSetTapToMute = { scope.launch { prefs.setTapToMuteEnabled(it) } },
+                                    onSetBiometricEnabled = { scope.launch { prefs.setBiometricEnabled(it) } },
+                                    onSetAutoLockOnStop = { scope.launch { prefs.setAutoLockOnStop(it) } },
+                                    onSetAlwaysSecureWindow = { scope.launch { prefs.setAlwaysSecureWindow(it) } },
+                                    onClearTemp = {
+                                        scope.launch {
+                                            storage.clearTempFiles()
+                                            storageUsage = storage.calculateStorageUsage()
+                                            showToast("Temp cache cleaned")
+                                        }
                                     }
                                 )
                             }
-                        },
-                        onOpenCookieLogin = {
-                            showSettings = false
-                            startActivity(Intent(this@MainActivity, WebViewCookieActivity::class.java))
-                        },
-                        onClearCookies = {
-                            storage.clearCookies()
-                            hasCookies = false
-                            showToast("Cookies cleared")
-                        },
-                        onToggleBiometric = { enabled ->
-                            scope.launch { prefs.setBiometricEnabled(enabled) }
-                        },
-                        onToggleAutoNext = { autoNext ->
-                            scope.launch { prefs.setAutoNext(autoNext) }
-                        },
-                        onToggleStartMuted = { muted ->
-                            scope.launch { prefs.setStartMuted(muted) }
-                        },
-                        onClearTemp = {
-                            scope.launch {
-                                storage.clearTempFiles()
-                                storageUsage = storage.calculateStorageUsage()
-                                showToast("Temp cache cleaned")
+                        }
+
+                        // Floating 4-icon Liquid Glass Dock (~80% width, hidden in Full-Screen viewer mode)
+                        AnimatedVisibility(
+                            visible = !isFullscreen,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier.align(Alignment.BottomCenter)
+                        ) {
+                            LiquidGlassDock(
+                                activeTab = activeTab,
+                                onSelectTab = { tab ->
+                                    isFullscreen = false
+                                    when (tab) {
+                                        VaultTab.SFW -> {
+                                            activeTab = VaultTab.SFW
+                                            sfwViewMode = SectionViewMode.Grid
+                                        }
+                                        VaultTab.ADD -> activeTab = VaultTab.ADD
+                                        VaultTab.NSFW -> {
+                                            if (activeTab == VaultTab.NSFW && isNsfwUnlocked) {
+                                                nsfwViewMode = SectionViewMode.Grid
+                                            } else {
+                                                showNsfwConfirm = true
+                                            }
+                                        }
+                                        VaultTab.SETTINGS -> activeTab = VaultTab.SETTINGS
+                                    }
+                                }
+                            )
+                        }
+
+                        // Quiet Liquid Glass toast pill
+                        AnimatedVisibility(
+                            visible = toastMessage != null,
+                            enter = fadeIn(),
+                            exit = fadeOut(),
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .navigationBarsPadding()
+                                .padding(bottom = if (isFullscreen) 28.dp else 88.dp)
+                        ) {
+                            LiquidGlassSurface(
+                                shape = RoundedCornerShape(20.dp),
+                                fillColor = VaultColors.GlassFillStrong,
+                                borderColor = glassConfig.specularBorderColor
+                            ) {
+                                Text(
+                                    text = toastMessage.orEmpty(),
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VaultColors.TextPrimary,
+                                    modifier = Modifier.padding(horizontal = 16.dp, vertical = 9.dp)
+                                )
                             }
                         }
-                    )
+                    }
+
+                    // Mandatory Confirmation Gate + Fingerprint/Credential Unlock for Locked Section
+                    if (showNsfwConfirm) {
+                        NsfwConfirmDialog(
+                            biometricRequired = settings.biometricEnabled,
+                            onCancel = { showNsfwConfirm = false },
+                            onConfirm = ::enterLockedAfterGate
+                        )
+                    }
                 }
             }
         }
     }
 
-    private fun authenticateBiometricOrPin(
+    private fun authenticateFingerprintOrCredential(
         onSuccess: () -> Unit,
         onError: (String) -> Unit
     ) {
         val manager = BiometricManager.from(this)
-        val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
-            BiometricManager.Authenticators.BIOMETRIC_WEAK or
-            BiometricManager.Authenticators.DEVICE_CREDENTIAL
-
-        val canAuth = manager.canAuthenticate(authenticators)
-        if (canAuth != BiometricManager.BIOMETRIC_SUCCESS) {
-            // Device has no biometric or screen lock enrolled; fall back to confirmation already accepted
-            onSuccess()
-            return
-        }
-
         val executor = ContextCompat.getMainExecutor(this)
-        val prompt = BiometricPrompt(
-            this,
-            executor,
-            object : BiometricPrompt.AuthenticationCallback() {
-                override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
-                    onSuccess()
-                }
 
-                override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
-                    if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
-                        errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
-                    ) {
-                        onError(errString.toString())
-                    }
+        val callback = object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult) {
+                onSuccess()
+            }
+
+            override fun onAuthenticationError(errorCode: Int, errString: CharSequence) {
+                if (errorCode != BiometricPrompt.ERROR_USER_CANCELED &&
+                    errorCode != BiometricPrompt.ERROR_NEGATIVE_BUTTON
+                ) {
+                    onError(errString.toString())
                 }
             }
-        )
+        }
 
-        val promptInfo = BiometricPrompt.PromptInfo.Builder()
-            .setTitle("Verify identity")
-            .setAllowedAuthenticators(authenticators)
-            .build()
+        val prompt = BiometricPrompt(this, executor, callback)
 
-        prompt.authenticate(promptInfo)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val authenticators = BiometricManager.Authenticators.BIOMETRIC_STRONG or
+                BiometricManager.Authenticators.DEVICE_CREDENTIAL
+            if (manager.canAuthenticate(authenticators) != BiometricManager.BIOMETRIC_SUCCESS) {
+                // Fall back if device has neither strong biometric nor screen lock configured
+                onError("Set up fingerprint or device lock in Android Settings")
+                return
+            }
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Private Vault")
+                .setSubtitle("Confirm your fingerprint or device credential")
+                .setAllowedAuthenticators(authenticators)
+                .build()
+            prompt.authenticate(promptInfo)
+        } else {
+            @Suppress("DEPRECATION")
+            val promptInfo = BiometricPrompt.PromptInfo.Builder()
+                .setTitle("Unlock Private Vault")
+                .setSubtitle("Confirm your fingerprint or device credential")
+                .setDeviceCredentialAllowed(true)
+                .build()
+            prompt.authenticate(promptInfo)
+        }
     }
 
     override fun onDestroy() {

@@ -4,33 +4,36 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.Spring
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.spring
-import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.Icon
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.unit.dp
 import com.onlyillegal.reelvault.ui.theme.VaultColors
@@ -38,40 +41,27 @@ import com.onlyillegal.reelvault.ui.theme.VaultColors
 enum class VaultTab {
     SFW,
     ADD,
-    NSFW
+    NSFW,
+    SETTINGS
 }
 
 /**
- * Floating translucent Liquid Glass pill dock with strictly 3 vector icons and ZERO text labels.
- * - Left: SFW Feed icon (double-tap when active toggles Feed <-> Grid)
- * - Center: Elevated 58.dp circular '+' button (default launch tab)
- * - Right: Discreet Lock icon for NSFW (always gated by confirmation dialog; double-tap toggles Grid)
+ * Wide floating Liquid Glass pill dock (~80% screen width, configurable in Settings)
+ * with 4 equal-sized vector icons and zero text labels:
+ * 1. SFW
+ * 2. Add (+)
+ * 3. Locked / NSFW
+ * 4. Settings (Gear)
  */
 @Composable
 fun LiquidGlassDock(
     activeTab: VaultTab,
-    onSfwTap: () -> Unit,
-    onSfwDoubleTap: () -> Unit,
-    onAddTap: () -> Unit,
-    onNsfwTap: () -> Unit,
-    onNsfwDoubleTap: () -> Unit,
+    onSelectTab: (VaultTab) -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val haptics = LocalHapticFeedback.current
-
-    val sfwTint by animateColorAsState(
-        targetValue = if (activeTab == VaultTab.SFW) VaultColors.TextPrimary else VaultColors.TextSecondary,
-        label = "sfwTint"
-    )
-    val nsfwTint by animateColorAsState(
-        targetValue = if (activeTab == VaultTab.NSFW) VaultColors.TextPrimary else VaultColors.TextSecondary,
-        label = "nsfwTint"
-    )
-    val addScale by animateFloatAsState(
-        targetValue = if (activeTab == VaultTab.ADD) 1.05f else 1.0f,
-        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
-        label = "addScale"
-    )
+    val config = LocalGlassConfig.current
+    val widthFraction = (config.dockWidthPercent / 100f).coerceIn(0.72f, 0.92f)
+    val dockFill = Color(0xFF141416).copy(alpha = config.dockOpacity.coerceIn(0.45f, 0.96f))
 
     Box(
         modifier = modifier
@@ -80,110 +70,114 @@ fun LiquidGlassDock(
             .padding(bottom = 14.dp),
         contentAlignment = Alignment.BottomCenter
     ) {
-        // Horizontal floating frosted pill dock
         LiquidGlassSurface(
             modifier = Modifier
-                .height(54.dp)
-                .width(228.dp),
+                .fillMaxWidth(widthFraction)
+                .height(58.dp),
             shape = RoundedCornerShape(30.dp),
-            fillColor = VaultColors.GlassFillStrong,
-            borderColor = VaultColors.GlassBorder,
+            fillColor = dockFill,
+            borderColor = config.defaultBorderColor,
             borderWidth = 1.dp,
-            specularAlpha = 0.09f
+            blurRadiusPx = config.blurRadiusPx,
+            specularAlpha = 0.10f
         ) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 14.dp),
+                    .fillMaxHeight()
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                horizontalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // Left Icon: SFW Feed / Grid toggle
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .pointerInput(activeTab) {
-                            detectTapGestures(
-                                onTap = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onSfwTap()
-                                },
-                                onDoubleTap = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onSfwDoubleTap()
-                                }
-                            )
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.SmartDisplay,
-                        contentDescription = null,
-                        tint = sfwTint,
-                        modifier = Modifier.size(26.dp)
-                    )
-                }
-
-                // Space reserved for the elevated center '+' button
-                Spacer(modifier = Modifier.width(62.dp))
-
-                // Right Icon: Discreet Lock icon (NSFW)
-                Box(
-                    modifier = Modifier
-                        .size(48.dp)
-                        .pointerInput(activeTab) {
-                            detectTapGestures(
-                                onTap = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                                    onNsfwTap()
-                                },
-                                onDoubleTap = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    onNsfwDoubleTap()
-                                }
-                            )
-                        },
-                    contentAlignment = Alignment.Center
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Lock,
-                        contentDescription = null,
-                        tint = nsfwTint,
-                        modifier = Modifier.size(24.dp)
-                    )
-                }
+                DockIconSlot(
+                    icon = Icons.Rounded.SmartDisplay,
+                    contentDescription = "SFW",
+                    selected = activeTab == VaultTab.SFW,
+                    onClick = { onSelectTab(VaultTab.SFW) },
+                    modifier = Modifier.weight(1f)
+                )
+                DockIconSlot(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = "Add",
+                    selected = activeTab == VaultTab.ADD,
+                    onClick = { onSelectTab(VaultTab.ADD) },
+                    modifier = Modifier.weight(1f)
+                )
+                DockIconSlot(
+                    icon = Icons.Rounded.Lock,
+                    contentDescription = "Locked",
+                    selected = activeTab == VaultTab.NSFW,
+                    onClick = { onSelectTab(VaultTab.NSFW) },
+                    modifier = Modifier.weight(1f)
+                )
+                DockIconSlot(
+                    icon = Icons.Rounded.Settings,
+                    contentDescription = "Settings",
+                    selected = activeTab == VaultTab.SETTINGS,
+                    onClick = { onSelectTab(VaultTab.SETTINGS) },
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
+    }
+}
 
-        // Center Icon: Exaggerated elevated 58.dp circular Liquid Glass '+' button
-        LiquidGlassSurface(
-            modifier = Modifier
-                .offset(y = (-10).dp)
-                .size(58.dp)
-                .graphicsLayer {
-                    scaleX = addScale
-                    scaleY = addScale
+@Composable
+private fun DockIconSlot(
+    icon: ImageVector,
+    contentDescription: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val haptics = LocalHapticFeedback.current
+    val interactionSource = remember { MutableInteractionSource() }
+    val config = LocalGlassConfig.current
+
+    val iconTint by animateColorAsState(
+        targetValue = if (selected) VaultColors.TextPrimary else VaultColors.TextSecondary,
+        label = "dockTint"
+    )
+    val pillFill by animateColorAsState(
+        targetValue = if (selected) Color.White.copy(alpha = 0.14f) else Color.Transparent,
+        label = "dockPill"
+    )
+    val pillBorder by animateColorAsState(
+        targetValue = if (selected) config.specularBorderColor else Color.Transparent,
+        label = "dockPillBorder"
+    )
+    val scale by animateFloatAsState(
+        targetValue = if (selected) 1.0f else 0.94f,
+        animationSpec = spring(stiffness = Spring.StiffnessMediumLow),
+        label = "dockScale"
+    )
+
+    Box(
+        modifier = modifier
+            .fillMaxHeight()
+            .clip(RoundedCornerShape(24.dp))
+            .background(pillFill)
+            .border(width = 1.dp, color = pillBorder, shape = RoundedCornerShape(24.dp))
+            .clickable(
+                interactionSource = interactionSource,
+                indication = null,
+                onClick = {
+                    haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                    onClick()
                 }
-                .pointerInput(Unit) {
-                    detectTapGestures(
-                        onTap = {
-                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onAddTap()
-                        }
-                    )
-                },
-            shape = CircleShape,
-            fillColor = if (activeTab == VaultTab.ADD) Color(0xE6202024) else VaultColors.GlassFillStrong,
-            borderColor = if (activeTab == VaultTab.ADD) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder,
-            borderWidth = 1.dp,
-            specularAlpha = if (activeTab == VaultTab.ADD) 0.16f else 0.10f
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Add,
-                contentDescription = null,
-                tint = VaultColors.TextPrimary,
-                modifier = Modifier.size(30.dp)
-            )
-        }
+            ),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = contentDescription,
+            tint = iconTint,
+            modifier = Modifier
+                .size(24.dp)
+                .graphicsLayer {
+                    scaleX = scale
+                    scaleY = scale
+                }
+        )
     }
 }

@@ -18,6 +18,7 @@ data class DownloadTaskEntity(
     val title: String = "",
     val platform: String = "",
     val errorMessage: String? = null,
+    val errorLog: String? = null,
     val workId: String? = null,
     val createdAt: Long = System.currentTimeMillis(),
     val updatedAt: Long = System.currentTimeMillis()

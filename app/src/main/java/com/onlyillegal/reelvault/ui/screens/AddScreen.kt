@@ -9,6 +9,7 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.interaction.collectIsPressedAsState
@@ -28,18 +29,21 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
-import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -62,19 +66,23 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.AnnotatedString
+import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.onlyillegal.reelvault.data.db.DownloadStatus
 import com.onlyillegal.reelvault.data.db.DownloadTaskEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.data.extractor.UrlUtils
 import com.onlyillegal.reelvault.ui.components.FormatUtils
-import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
+import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 
 @Composable
@@ -83,9 +91,9 @@ fun AddScreen(
     onEnqueue: (url: String, category: VaultCategory) -> Unit,
     onRetry: (DownloadTaskEntity) -> Unit,
     onDismiss: (DownloadTaskEntity) -> Unit,
-    onOpenSettings: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
+    val config = LocalGlassConfig.current
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
     val keyboard = LocalSoftwareKeyboardController.current
@@ -94,6 +102,7 @@ fun AddScreen(
     var inputVisible by remember { mutableStateOf(false) }
     var urlText by remember { mutableStateOf("") }
     var requestFocusTick by remember { mutableStateOf(0) }
+    var logTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
 
     LaunchedEffect(requestFocusTick) {
         if (requestFocusTick > 0 && inputVisible) {
@@ -137,27 +146,10 @@ fun AddScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VaultColors.PitchBlack)
+            .background(config.canvasColor)
             .statusBarsPadding()
             .imePadding()
     ) {
-        // Subtle top-right Settings gear icon
-        LiquidGlassIconButton(
-            onClick = onOpenSettings,
-            size = 42.dp,
-            fillColor = VaultColors.GlassFillSubtle,
-            modifier = Modifier
-                .align(Alignment.TopEnd)
-                .padding(top = 12.dp, end = 16.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Settings,
-                contentDescription = "Settings",
-                tint = VaultColors.TextSecondary,
-                modifier = Modifier.size(20.dp)
-            )
-        }
-
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -190,7 +182,7 @@ fun AddScreen(
                     ),
                 shape = RoundedCornerShape(34.dp),
                 fillColor = VaultColors.GlassFillStrong,
-                borderColor = VaultColors.GlassBorderSpecular,
+                borderColor = config.specularBorderColor,
                 borderWidth = 1.dp,
                 specularAlpha = 0.14f
             ) {
@@ -235,7 +227,7 @@ fun AddScreen(
                             .height(54.dp),
                         shape = RoundedCornerShape(27.dp),
                         fillColor = VaultColors.GlassFill,
-                        borderColor = if (isUrlValid) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder
+                        borderColor = if (isUrlValid) config.specularBorderColor else config.defaultBorderColor
                     ) {
                         Row(
                             modifier = Modifier
@@ -308,7 +300,6 @@ fun AddScreen(
 
                     Spacer(modifier = Modifier.height(14.dp))
 
-                    // Two prominent 1-tap Liquid Glass destination buttons (icon-only, matching dock)
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -320,7 +311,7 @@ fun AddScreen(
                                 .clickable(enabled = isUrlValid) { submitCategory(VaultCategory.SFW) },
                             shape = RoundedCornerShape(22.dp),
                             fillColor = if (isUrlValid) VaultColors.GlassFillStrong else VaultColors.GlassFillSubtle,
-                            borderColor = if (isUrlValid) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder,
+                            borderColor = if (isUrlValid) config.specularBorderColor else config.defaultBorderColor,
                             specularAlpha = if (isUrlValid) 0.12f else 0.04f
                         ) {
                             Icon(
@@ -338,7 +329,7 @@ fun AddScreen(
                                 .clickable(enabled = isUrlValid) { submitCategory(VaultCategory.NSFW) },
                             shape = RoundedCornerShape(22.dp),
                             fillColor = if (isUrlValid) VaultColors.GlassFillStrong else VaultColors.GlassFillSubtle,
-                            borderColor = if (isUrlValid) VaultColors.GlassBorderSpecular else VaultColors.GlassBorder,
+                            borderColor = if (isUrlValid) config.specularBorderColor else config.defaultBorderColor,
                             specularAlpha = if (isUrlValid) 0.12f else 0.04f
                         ) {
                             Icon(
@@ -365,7 +356,8 @@ fun AddScreen(
                         DownloadQueueRow(
                             task = task,
                             onRetry = { onRetry(task) },
-                            onDismiss = { onDismiss(task) }
+                            onDismiss = { onDismiss(task) },
+                            onViewLog = { logTask = task }
                         )
                     }
                 }
@@ -375,16 +367,139 @@ fun AddScreen(
             }
         }
     }
+
+    // Full Copyable Error Log Modal
+    logTask?.let { failed ->
+        val fullLogText = failed.errorLog?.takeIf { it.isNotBlank() }
+            ?: failed.errorMessage
+            ?: "No error details available."
+        Dialog(
+            onDismissRequest = { logTask = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable(onClick = { logTask = null }),
+                contentAlignment = Alignment.Center
+            ) {
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .padding(horizontal = 20.dp)
+                        .fillMaxWidth()
+                        .clickable(enabled = false) {},
+                    shape = RoundedCornerShape(24.dp),
+                    fillColor = VaultColors.GlassFillStrong,
+                    borderColor = VaultColors.SubtleDanger.copy(alpha = 0.45f),
+                    blurRadiusPx = 0f
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "Download Error Log",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VaultColors.TextPrimary
+                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(240.dp)
+                                .background(Color(0xFF0A0A0C), RoundedCornerShape(14.dp))
+                                .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp)
+                        ) {
+                            Text(
+                                text = fullLogText,
+                                style = MaterialTheme.typography.bodySmall.copy(
+                                    fontFamily = FontFamily.Monospace,
+                                    fontSize = 11.sp,
+                                    lineHeight = 16.sp
+                                ),
+                                color = VaultColors.TextSecondary
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            LiquidGlassSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .clickable {
+                                        clipboard.setText(AnnotatedString(fullLogText))
+                                        onShowMessage("Error log copied")
+                                    },
+                                shape = RoundedCornerShape(14.dp),
+                                fillColor = VaultColors.GlassFillSubtle
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.ContentCopy,
+                                        contentDescription = null,
+                                        tint = VaultColors.TextPrimary,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        "Copy Log",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        color = VaultColors.TextPrimary
+                                    )
+                                }
+                            }
+                            LiquidGlassSurface(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(44.dp)
+                                    .clickable {
+                                        logTask = null
+                                        onRetry(failed)
+                                    },
+                                shape = RoundedCornerShape(14.dp),
+                                fillColor = Color(0xE6FFFFFF),
+                                borderColor = Color.Transparent,
+                                specularAlpha = 0f
+                            ) {
+                                Row(verticalAlignment = Alignment.CenterVertically) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Refresh,
+                                        contentDescription = null,
+                                        tint = VaultColors.PitchBlack,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        "Retry",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = VaultColors.PitchBlack
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 @Composable
 private fun DownloadQueueRow(
     task: DownloadTaskEntity,
     onRetry: () -> Unit,
-    onDismiss: () -> Unit
+    onDismiss: () -> Unit,
+    onViewLog: () -> Unit
 ) {
     val isNsfw = task.category == VaultCategory.NSFW
-    val displayTitle = if (isNsfw) "Private clip" else task.title.ifBlank { "${task.platform} clip" }
+    val displayTitle = if (isNsfw) "Private item" else task.title.ifBlank { "${task.platform} item" }
     val statusText = when (task.status) {
         DownloadStatus.QUEUED -> "Queued"
         DownloadStatus.EXTRACTING -> "Preparing..."
@@ -393,18 +508,20 @@ private fun DownloadQueueRow(
             val eta = FormatUtils.formatEta(task.etaSeconds)
             if (eta.isNotEmpty()) "$pct%  •  $eta" else "$pct%"
         }
-        DownloadStatus.FAILED -> task.errorMessage?.take(60) ?: "Failed"
+        DownloadStatus.FAILED -> task.errorMessage?.take(90) ?: "Failed — tap log"
         DownloadStatus.COMPLETED -> "Saved"
     }
 
     LiquidGlassSurface(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(enabled = task.status == DownloadStatus.FAILED, onClick = onViewLog),
         shape = RoundedCornerShape(18.dp),
         fillColor = VaultColors.GlassFillSubtle,
         borderColor = if (task.status == DownloadStatus.FAILED) {
-            VaultColors.SubtleDanger.copy(alpha = 0.35f)
+            VaultColors.SubtleDanger.copy(alpha = 0.40f)
         } else {
-            VaultColors.GlassBorder
+            null
         },
         blurRadiusPx = 16f
     ) {
@@ -444,10 +561,10 @@ private fun DownloadQueueRow(
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
-                                imageVector = Icons.Rounded.Close,
-                                contentDescription = null,
+                                imageVector = Icons.Rounded.Article,
+                                contentDescription = "View log",
                                 tint = VaultColors.SubtleDanger,
-                                modifier = Modifier.size(16.dp)
+                                modifier = Modifier.size(15.dp)
                             )
                         }
                     }
@@ -479,7 +596,7 @@ private fun DownloadQueueRow(
                     style = MaterialTheme.typography.labelMedium,
                     color = if (task.status == DownloadStatus.FAILED) VaultColors.SubtleDanger
                     else VaultColors.TextSecondary,
-                    maxLines = 1,
+                    maxLines = 2,
                     overflow = TextOverflow.Ellipsis
                 )
             }

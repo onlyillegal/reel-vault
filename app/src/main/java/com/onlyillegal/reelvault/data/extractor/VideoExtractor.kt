@@ -1,15 +1,22 @@
 package com.onlyillegal.reelvault.data.extractor
 
+import com.onlyillegal.reelvault.data.db.MediaType
 import java.io.File
 
 data class ExtractedMedia(
-    val videoFile: File,
+    val mediaType: MediaType,
+    val mediaFiles: List<File>, // Single video, single photo, or ordered carousel slides
     val thumbFile: File?,
     val title: String,
     val platform: String,
     val durationMs: Long,
     val fileSizeBytes: Long
 )
+
+class ExtractorException(
+    message: String,
+    val fullLog: String
+) : Exception(message)
 
 interface VideoExtractor {
     suspend fun ensureInitialized()
@@ -25,6 +32,8 @@ interface VideoExtractor {
     fun cancel(taskId: String)
 
     suspend fun updateExtractor(): Result<String>
+
+    suspend fun resetBinariesAndUpdate(): Result<String>
 
     fun currentVersion(): String?
 }

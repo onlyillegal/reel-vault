@@ -20,14 +20,11 @@ interface ReelDao {
     @Query("SELECT * FROM reels WHERE id IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<ReelEntity>
 
-    @Query("SELECT COUNT(*) FROM reels WHERE category = :category")
-    fun observeCountByCategory(category: VaultCategory): Flow<Int>
-
-    @Query("SELECT COALESCE(SUM(fileSizeBytes), 0) FROM reels WHERE category = :category")
-    fun observeTotalBytesByCategory(category: VaultCategory): Flow<Long>
-
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(reel: ReelEntity)
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAll(reels: List<ReelEntity>)
 
     @Update
     suspend fun update(reel: ReelEntity)
@@ -42,9 +39,20 @@ interface ReelDao {
     suspend fun setSavedToGallery(id: String, saved: Boolean)
 
     @Query(
-        "UPDATE reels SET category = :category, localVideoPath = :videoPath, thumbPath = :thumbPath WHERE id = :id"
+        """
+        UPDATE reels
+        SET category = :category, localVideoPath = :mediaPath, thumbPath = :thumbPath,
+            carouselPaths = :carouselPaths
+        WHERE id = :id
+        """
     )
-    suspend fun moveCategory(id: String, category: VaultCategory, videoPath: String, thumbPath: String)
+    suspend fun moveCategory(
+        id: String,
+        category: VaultCategory,
+        mediaPath: String,
+        thumbPath: String,
+        carouselPaths: String
+    )
 
     @Delete
     suspend fun delete(reel: ReelEntity)

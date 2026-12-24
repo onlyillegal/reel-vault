@@ -25,12 +25,13 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
-import androidx.compose.foundation.lazy.grid.itemsIndexed
+import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
@@ -48,6 +49,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
@@ -56,12 +58,15 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
+import com.onlyillegal.reelvault.data.db.MediaFilter
+import com.onlyillegal.reelvault.data.db.MediaType
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
+import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import java.io.File
 
@@ -69,18 +74,30 @@ import java.io.File
 @Composable
 fun VaultGridScreen(
     category: VaultCategory,
-    reels: List<ReelEntity>,
-    onSelectClip: (index: Int) -> Unit,
-    onSwitchToFeed: () -> Unit,
+    allItems: List<ReelEntity>,
+    columns: Int,
+    showBadges: Boolean,
+    activeFilter: MediaFilter,
+    onFilterChange: (MediaFilter) -> Unit,
+    onOpenItem: (ReelEntity) -> Unit,
     onBatchSaveToGallery: (List<ReelEntity>) -> Unit,
     onBatchMoveCategory: (List<ReelEntity>) -> Unit,
     onBatchDelete: (List<ReelEntity>) -> Unit,
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
+    val config = LocalGlassConfig.current
     val haptics = LocalHapticFeedback.current
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var showBatchExportConfirm by remember { mutableStateOf(false) }
+
+    val filteredItems = remember(allItems, activeFilter) {
+        when (activeFilter) {
+            MediaFilter.ALL -> allItems
+            MediaFilter.VIDEOS -> allItems.filter { it.mediaType == MediaType.VIDEO }
+            MediaFilter.PHOTOS -> allItems.filter { it.mediaType == MediaType.PHOTO }
+        }
+    }
 
     val inSelectionMode = selectedIds.isNotEmpty()
 
@@ -88,22 +105,22 @@ fun VaultGridScreen(
         onNsfwExportConfirmChange(showBatchExportConfirm)
     }
 
-    val selectedReels = remember(selectedIds, reels) {
-        reels.filter { it.id in selectedIds }
+    val selectedItems = remember(selectedIds, allItems) {
+        allItems.filter { it.id in selectedIds }
     }
 
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(VaultColors.PitchBlack)
+            .background(config.canvasColor)
             .statusBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // Minimal header
+            // Minimal header with count or multi-select controls
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                    .padding(horizontal = 16.dp, vertical = 10.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -117,10 +134,8 @@ fun VaultGridScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (inSelectionMode) "${selectedIds.size} selected" else "${reels.size}",
-                        style = MaterialTheme.typography.titleMedium.copy(
-                            fontFeatureSettings = "tnum"
-                        ),
+                        text = if (inSelectionMode) "${selectedIds.size} selected" else "${filteredItems.size}",
+                        style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                         color = VaultColors.TextPrimary
                     )
                 }
@@ -129,19 +144,19 @@ fun VaultGridScreen(
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         LiquidGlassSurface(
                             modifier = Modifier
-                                .height(36.dp)
+                                .height(34.dp)
                                 .clickable {
-                                    selectedIds = if (selectedIds.size == reels.size) {
+                                    selectedIds = if (selectedIds.size == filteredItems.size) {
                                         emptySet()
                                     } else {
-                                        reels.map { it.id }.toSet()
+                                        filteredItems.map { it.id }.toSet()
                                     }
                                 },
-                            shape = RoundedCornerShape(18.dp),
+                            shape = RoundedCornerShape(17.dp),
                             fillColor = VaultColors.GlassFillSubtle
                         ) {
                             Text(
-                                text = if (selectedIds.size == reels.size) "None" else "All",
+                                text = if (selectedIds.size == filteredItems.size) "None" else "All",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = VaultColors.TextPrimary,
                                 modifier = Modifier.padding(horizontal = 12.dp)
@@ -149,76 +164,95 @@ fun VaultGridScreen(
                         }
                         LiquidGlassIconButton(
                             onClick = { selectedIds = emptySet() },
-                            size = 36.dp,
+                            size = 34.dp,
                             fillColor = VaultColors.GlassFillSubtle
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.Close,
                                 contentDescription = "Cancel",
                                 tint = VaultColors.TextPrimary,
-                                modifier = Modifier.size(18.dp)
+                                modifier = Modifier.size(16.dp)
                             )
                         }
-                    }
-                } else {
-                    LiquidGlassIconButton(
-                        onClick = onSwitchToFeed,
-                        size = 38.dp,
-                        fillColor = VaultColors.GlassFillSubtle
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.PlayArrow,
-                            contentDescription = "Feed View",
-                            tint = VaultColors.TextPrimary,
-                            modifier = Modifier.size(20.dp)
-                        )
                     }
                 }
             }
 
-            if (reels.isEmpty()) {
+            // Compact All / Videos / Photos filter chips
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChipPill(
+                    label = "All",
+                    selected = activeFilter == MediaFilter.ALL,
+                    onClick = { onFilterChange(MediaFilter.ALL) }
+                )
+                FilterChipPill(
+                    label = "Videos",
+                    selected = activeFilter == MediaFilter.VIDEOS,
+                    onClick = { onFilterChange(MediaFilter.VIDEOS) }
+                )
+                FilterChipPill(
+                    label = "Photos",
+                    selected = activeFilter == MediaFilter.PHOTOS,
+                    onClick = { onFilterChange(MediaFilter.PHOTOS) }
+                )
+            }
+
+            if (filteredItems.isEmpty()) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
                 ) {
                     Text(
-                        text = if (category == VaultCategory.NSFW) "No private clips" else "Vault is empty",
+                        text = when (activeFilter) {
+                            MediaFilter.ALL -> if (category == VaultCategory.NSFW) "No private items" else "Vault is empty"
+                            MediaFilter.VIDEOS -> "No videos"
+                            MediaFilter.PHOTOS -> "No photos"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         color = VaultColors.TextSecondary
                     )
                 }
             } else {
                 LazyVerticalGrid(
-                    columns = GridCells.Fixed(3),
+                    columns = GridCells.Fixed(columns.coerceIn(2, 4)),
                     contentPadding = PaddingValues(start = 2.dp, end = 2.dp, bottom = 120.dp),
                     horizontalArrangement = Arrangement.spacedBy(2.dp),
                     verticalArrangement = Arrangement.spacedBy(2.dp),
                     modifier = Modifier.fillMaxSize()
                 ) {
-                    itemsIndexed(reels, key = { _, item -> item.id }) { index, reel ->
-                        val isSelected = reel.id in selectedIds
+                    items(filteredItems, key = { it.id }) { item ->
+                        val isSelected = item.id in selectedIds
+                        val isVideo = item.mediaType == MediaType.VIDEO
+
                         Box(
                             modifier = Modifier
-                                .aspectRatio(9f / 14f)
+                                .aspectRatio(9f / 13f)
                                 .background(Color(0xFF0E0E10))
                                 .combinedClickable(
                                     onClick = {
                                         if (inSelectionMode) {
-                                            selectedIds = if (isSelected) selectedIds - reel.id
-                                            else selectedIds + reel.id
+                                            selectedIds = if (isSelected) selectedIds - item.id
+                                            else selectedIds + item.id
                                         } else {
-                                            onSelectClip(index)
+                                            onOpenItem(item)
                                         }
                                     },
                                     onLongClick = {
                                         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        selectedIds = selectedIds + reel.id
+                                        selectedIds = selectedIds + item.id
                                     }
                                 )
                         ) {
-                            if (reel.thumbPath.isNotEmpty() && File(reel.thumbPath).exists()) {
+                            val previewPath = item.thumbPath.ifBlank { item.localVideoPath }
+                            if (previewPath.isNotEmpty() && File(previewPath).exists()) {
                                 AsyncImage(
-                                    model = File(reel.thumbPath),
+                                    model = File(previewPath),
                                     contentDescription = null,
                                     contentScale = ContentScale.Crop,
                                     modifier = Modifier.fillMaxSize()
@@ -230,7 +264,7 @@ fun VaultGridScreen(
                                     modifier = Modifier
                                         .fillMaxSize()
                                         .background(Color.Black.copy(alpha = 0.45f))
-                                        .border(2.dp, Color.White.copy(alpha = 0.85f))
+                                        .border(2.dp, Color.White.copy(alpha = 0.90f))
                                 )
                                 Box(
                                     modifier = Modifier
@@ -247,13 +281,13 @@ fun VaultGridScreen(
                                         modifier = Modifier.size(14.dp)
                                     )
                                 }
-                            } else if (reel.savedToGallery) {
+                            } else if (item.savedToGallery) {
                                 Box(
                                     modifier = Modifier
                                         .align(Alignment.TopEnd)
                                         .padding(6.dp)
                                         .size(18.dp)
-                                        .background(Color.Black.copy(alpha = 0.55f), CircleShape),
+                                        .background(Color.Black.copy(alpha = 0.58f), CircleShape),
                                     contentAlignment = Alignment.Center
                                 ) {
                                     Icon(
@@ -265,23 +299,67 @@ fun VaultGridScreen(
                                 }
                             }
 
-                            if (reel.durationMs > 0L) {
-                                Text(
-                                    text = FormatUtils.formatDuration(reel.durationMs),
-                                    style = MaterialTheme.typography.labelMedium.copy(
-                                        fontSize = 10.sp,
-                                        fontWeight = FontWeight.Medium
-                                    ),
-                                    color = Color.White.copy(alpha = 0.9f),
-                                    modifier = Modifier
-                                        .align(Alignment.BottomEnd)
-                                        .padding(5.dp)
-                                        .background(
-                                            Color.Black.copy(alpha = 0.55f),
-                                            RoundedCornerShape(4.dp)
+                            // Crisp ▶ video or IMG / carousel badge
+                            if (showBadges) {
+                                if (isVideo) {
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(5.dp)
+                                            .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
+                                            .padding(horizontal = 4.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.PlayArrow,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(11.dp)
                                         )
-                                        .padding(horizontal = 4.dp, vertical = 1.dp)
-                                )
+                                        if (item.durationMs > 0L) {
+                                            Spacer(modifier = Modifier.width(2.dp))
+                                            Text(
+                                                text = FormatUtils.formatDuration(item.durationMs),
+                                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier
+                                            .align(Alignment.BottomEnd)
+                                            .padding(5.dp)
+                                            .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
+                                            .padding(horizontal = 5.dp, vertical = 2.dp),
+                                        verticalAlignment = Alignment.CenterVertically
+                                    ) {
+                                        if (item.isCarousel) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Collections,
+                                                contentDescription = null,
+                                                tint = Color.White,
+                                                modifier = Modifier.size(10.dp)
+                                            )
+                                            Spacer(modifier = Modifier.width(3.dp))
+                                            Text(
+                                                text = "${item.slideCount}",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                                color = Color.White
+                                            )
+                                        } else {
+                                            Text(
+                                                text = "IMG",
+                                                style = MaterialTheme.typography.labelMedium.copy(
+                                                    fontSize = 9.sp,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    letterSpacing = 0.4.sp
+                                                ),
+                                                color = Color.White
+                                            )
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -297,12 +375,12 @@ fun VaultGridScreen(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
-                .padding(bottom = 92.dp, start = 20.dp, end = 20.dp)
+                .padding(bottom = 92.dp, start = 24.dp, end = 24.dp)
         ) {
             LiquidGlassSurface(
                 shape = RoundedCornerShape(24.dp),
                 fillColor = VaultColors.GlassFillStrong,
-                borderColor = VaultColors.GlassBorderSpecular
+                borderColor = config.specularBorderColor
             ) {
                 Row(
                     modifier = Modifier
@@ -318,7 +396,7 @@ fun VaultGridScreen(
                             if (category == VaultCategory.NSFW) {
                                 showBatchExportConfirm = true
                             } else {
-                                onBatchSaveToGallery(selectedReels)
+                                onBatchSaveToGallery(selectedItems)
                                 selectedIds = emptySet()
                             }
                         }
@@ -327,7 +405,7 @@ fun VaultGridScreen(
                         icon = Icons.Rounded.SwapHoriz,
                         label = "Move",
                         onClick = {
-                            onBatchMoveCategory(selectedReels)
+                            onBatchMoveCategory(selectedItems)
                             selectedIds = emptySet()
                         }
                     )
@@ -344,13 +422,13 @@ fun VaultGridScreen(
 
     if (showBatchExportConfirm) {
         GlassConfirmDialog(
-            title = "Export ${selectedReels.size} private clips?",
-            message = "These copies will be visible in public Movies/ReelVault.",
+            title = "Export ${selectedItems.size} private items?",
+            message = "Original untouched files will be copied to public Movies/ReelVault or Pictures/ReelVault.",
             confirmLabel = "Export",
             onCancel = { showBatchExportConfirm = false },
             onConfirm = {
                 showBatchExportConfirm = false
-                onBatchSaveToGallery(selectedReels)
+                onBatchSaveToGallery(selectedItems)
                 selectedIds = emptySet()
             }
         )
@@ -358,16 +436,45 @@ fun VaultGridScreen(
 
     if (showBatchDeleteConfirm) {
         GlassConfirmDialog(
-            title = "Delete ${selectedReels.size} clips?",
+            title = "Delete ${selectedItems.size} items?",
             message = "This permanently removes them from your offline vault.",
             confirmLabel = "Delete",
             isDestructive = true,
             onCancel = { showBatchDeleteConfirm = false },
             onConfirm = {
                 showBatchDeleteConfirm = false
-                onBatchDelete(selectedReels)
+                onBatchDelete(selectedItems)
                 selectedIds = emptySet()
             }
+        )
+    }
+}
+
+@Composable
+private fun FilterChipPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val config = LocalGlassConfig.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(16.dp))
+            .background(if (selected) Color.White.copy(alpha = 0.16f) else Color.White.copy(alpha = 0.05f))
+            .border(
+                width = 1.dp,
+                color = if (selected) config.specularBorderColor else config.defaultBorderColor,
+                shape = RoundedCornerShape(16.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 6.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) VaultColors.TextPrimary else VaultColors.TextSecondary
         )
     }
 }

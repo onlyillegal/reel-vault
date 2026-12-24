@@ -13,6 +13,10 @@ import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
@@ -34,6 +38,7 @@ import androidx.compose.foundation.pager.VerticalPager
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Audiotrack
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -41,7 +46,8 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
-import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Fullscreen
+import androidx.compose.material.icons.rounded.FullscreenExit
 import androidx.compose.material.icons.rounded.Image
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreHoriz
@@ -71,6 +77,7 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -101,6 +108,11 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
 
+/**
+ * Uncropped Reels-style vertical swipe video viewer.
+ * Strictly uses AspectRatioFrameLayout.RESIZE_MODE_FIT and ContentScale.Fit thumbnails
+ * so every video displays in its exact native aspect ratio centered on pure #000000 AMOLED canvas.
+ */
 @OptIn(UnstableApi::class)
 @kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -111,10 +123,16 @@ fun VaultFeedScreen(
     player: PooledReelPlayer,
     isMuted: Boolean,
     autoNext: Boolean,
+    isFullscreen: Boolean,
+    pinchToZoomEnabled: Boolean,
+    holdRight2xEnabled: Boolean,
+    doubleTapFavoriteEnabled: Boolean,
+    tapToMuteEnabled: Boolean,
     isActiveScreen: Boolean,
+    onToggleFullscreen: () -> Unit,
     onToggleMute: () -> Unit,
     onToggleAutoNext: () -> Unit,
-    onOpenGrid: () -> Unit,
+    onBackToGrid: () -> Unit,
     onToggleFavorite: (ReelEntity) -> Unit,
     onSaveToGallery: (ReelEntity) -> Unit,
     onMoveCategory: (ReelEntity) -> Unit,
@@ -136,6 +154,9 @@ fun VaultFeedScreen(
     var showMuteIndicator by remember { mutableStateOf(false) }
     var showFavoriteBurst by remember { mutableStateOf(false) }
 
+    var zoomScale by remember { mutableFloatStateOf(1f) }
+    var zoomOffset by remember { mutableStateOf(Offset.Zero) }
+
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember { mutableStateOf(false) }
@@ -149,7 +170,12 @@ fun VaultFeedScreen(
         onNsfwExportConfirmChange(exportConfirmAction != null)
     }
 
-    // Auto-advance when autoNext is enabled and clip ends
+    // Reset zoom smoothly whenever user swipes to another video
+    LaunchedEffect(pagerState.currentPage) {
+        zoomScale = 1f
+        zoomOffset = Offset.Zero
+    }
+
     LaunchedEffect(endedSignal) {
         if (endedSignal > 0L && autoNext && isActiveScreen && reels.isNotEmpty()) {
             val next = pagerState.currentPage + 1
@@ -159,7 +185,6 @@ fun VaultFeedScreen(
         }
     }
 
-    // Bind pooled ExoPlayer to the currently settled page
     val currentReel = reels.getOrNull(pagerState.currentPage)
     LaunchedEffect(currentReel?.id, currentReel?.localVideoPath, isActiveScreen, isMuted, autoNext) {
         if (isActiveScreen && currentReel != null) {
@@ -174,7 +199,6 @@ fun VaultFeedScreen(
         }
     }
 
-    // Position ticker for scrubbable bottom progress bar
     LaunchedEffect(currentReel?.id, isActiveScreen) {
         while (isActiveScreen && currentReel != null) {
             if (!isScrubbing) {
@@ -223,7 +247,7 @@ fun VaultFeedScreen(
                 )
                 Spacer(modifier = Modifier.height(12.dp))
                 Text(
-                    text = if (category == VaultCategory.NSFW) "No private clips" else "Vault is empty",
+                    text = if (category == VaultCategory.NSFW) "No private videos" else "No videos yet",
                     style = MaterialTheme.typography.titleMedium,
                     color = VaultColors.TextSecondary
                 )
@@ -240,6 +264,7 @@ fun VaultFeedScreen(
         VerticalPager(
             state = pagerState,
             beyondViewportPageCount = 1,
+            userScrollEnabled = zoomScale <= 1.02f,
             modifier = Modifier.fillMaxSize(),
             key = { index -> reels.getOrNull(index)?.id ?: "reel_$index" }
         ) { page ->
@@ -249,15 +274,17 @@ fun VaultFeedScreen(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(VaultColors.PitchBlack)
+                    .background(VaultColors.PitchBlack),
+                contentAlignment = Alignment.Center
             ) {
-                // Single pooled PlayerView mounted strictly on current page
+                // Single pooled PlayerView strictly fitted to native uncropped aspect ratio
                 if (isCurrent) {
                     AndroidView(
                         factory = { ctx ->
                             PlayerView(ctx).apply {
                                 useController = false
-                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_ZOOM
+                                resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
+                                setShutterBackgroundColor(android.graphics.Color.BLACK)
                                 layoutParams = FrameLayout.LayoutParams(
                                     ViewGroup.LayoutParams.MATCH_PARENT,
                                     ViewGroup.LayoutParams.MATCH_PARENT
@@ -266,224 +293,319 @@ fun VaultFeedScreen(
                             }
                         },
                         update = { view ->
+                            view.resizeMode = AspectRatioFrameLayout.RESIZE_MODE_FIT
                             if (view.player !== player.exoPlayer) {
                                 view.player = player.exoPlayer
                             }
                         },
-                        modifier = Modifier.fillMaxSize()
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                scaleX = zoomScale
+                                scaleY = zoomScale
+                                translationX = zoomOffset.x
+                                translationY = zoomOffset.y
+                            }
                     )
                 }
 
-                // Cached thumbnail shown seamlessly until ExoPlayer renders first frame
+                // Cached thumbnail shown seamlessly in exact original aspect ratio until first frame renders
                 val showThumb = !isCurrent || !firstFrameRendered
                 if (showThumb && reel.thumbPath.isNotEmpty() && File(reel.thumbPath).exists()) {
                     AsyncImage(
                         model = File(reel.thumbPath),
                         contentDescription = null,
-                        contentScale = ContentScale.Crop,
-                        modifier = Modifier.fillMaxSize()
+                        contentScale = ContentScale.Fit,
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .graphicsLayer {
+                                if (isCurrent) {
+                                    scaleX = zoomScale
+                                    scaleY = zoomScale
+                                    translationX = zoomOffset.x
+                                    translationY = zoomOffset.y
+                                }
+                            }
                     )
                 }
 
-                // Bottom legibility gradient scrim (subtle, non-neon)
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.BottomCenter)
-                        .fillMaxWidth()
-                        .height(220.dp)
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                // Subtle bottom scrim only when overlays are visible
+                if (!isFullscreen) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.BottomCenter)
+                            .fillMaxWidth()
+                            .height(210.dp)
+                            .background(
+                                Brush.verticalGradient(
+                                    colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.72f))
+                                )
                             )
-                        )
-                )
+                    )
+                }
 
-                // Main gesture layer (single-tap mute, double-tap center favorite)
+                // Gesture layer: optional pinch-to-zoom, single-tap mute/restore, double-tap favorite/reset zoom
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .pointerInput(reel.id) {
+                        .pointerInput(reel.id, tapToMuteEnabled, doubleTapFavoriteEnabled, isFullscreen, pinchToZoomEnabled) {
                             detectTapGestures(
                                 onTap = {
-                                    onToggleMute()
-                                    showMuteIndicator = true
+                                    if (isFullscreen) {
+                                        onToggleFullscreen()
+                                    } else if (tapToMuteEnabled) {
+                                        onToggleMute()
+                                        showMuteIndicator = true
+                                    }
                                 },
                                 onDoubleTap = {
-                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                    if (!reel.isFavorite) {
-                                        onToggleFavorite(reel)
+                                    if (zoomScale > 1.05f) {
+                                        zoomScale = 1f
+                                        zoomOffset = Offset.Zero
+                                    } else if (doubleTapFavoriteEnabled) {
+                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                        if (!reel.isFavorite) {
+                                            onToggleFavorite(reel)
+                                        }
+                                        showFavoriteBurst = true
                                     }
-                                    showFavoriteBurst = true
                                 }
                             )
                         }
+                        .then(
+                            if (pinchToZoomEnabled) {
+                                Modifier.pointerInput(reel.id) {
+                                    awaitEachGesture {
+                                        awaitFirstDown(requireUnconsumed = false)
+                                        do {
+                                            val event = awaitPointerEvent()
+                                            val zoomChange = event.calculateZoom()
+                                            val panChange = event.calculatePan()
+                                            val pointerCount = event.changes.count { it.pressed }
+                                            if (pointerCount >= 2 || zoomScale > 1.02f) {
+                                                val newScale = (zoomScale * zoomChange).coerceIn(1f, 4f)
+                                                val maxX = (size.width * (newScale - 1f)) / 2f
+                                                val maxY = (size.height * (newScale - 1f)) / 2f
+                                                zoomScale = newScale
+                                                zoomOffset = if (newScale <= 1.01f) {
+                                                    Offset.Zero
+                                                } else {
+                                                    Offset(
+                                                        x = (zoomOffset.x + panChange.x).coerceIn(-maxX, maxX),
+                                                        y = (zoomOffset.y + panChange.y).coerceIn(-maxY, maxY)
+                                                    )
+                                                }
+                                                event.changes.forEach { it.consume() }
+                                            }
+                                        } while (event.changes.any { it.pressed })
+                                    }
+                                }
+                            } else Modifier
+                        )
                 )
 
                 // Right-edge hold zone for 2x playback speed
-                Box(
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .fillMaxHeight()
-                        .fillMaxWidth(0.24f)
-                        .pointerInput(reel.id) {
-                            detectTapGestures(
-                                onPress = {
-                                    val pressJob = scope.launch {
-                                        delay(220L)
-                                        haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                        showSpeed2x = true
-                                        player.setSpeed(2.0f)
+                if (holdRight2xEnabled) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.CenterEnd)
+                            .fillMaxHeight()
+                            .fillMaxWidth(0.22f)
+                            .pointerInput(reel.id) {
+                                detectTapGestures(
+                                    onPress = {
+                                        val pressJob = scope.launch {
+                                            delay(220L)
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            showSpeed2x = true
+                                            player.setSpeed(2.0f)
+                                        }
+                                        tryAwaitRelease()
+                                        pressJob.cancel()
+                                        if (showSpeed2x) {
+                                            showSpeed2x = false
+                                            player.setSpeed(1.0f)
+                                        }
                                     }
-                                    tryAwaitRelease()
-                                    pressJob.cancel()
-                                    if (showSpeed2x) {
-                                        showSpeed2x = false
-                                        player.setSpeed(1.0f)
-                                    }
-                                }
-                            )
-                        }
-                )
+                                )
+                            }
+                    )
+                }
 
-                // Minimal bottom-left caption / metadata (zero fake engagement clutter)
-                Column(
+                // Bottom-left caption & metadata (hidden in full-screen mode)
+                AnimatedVisibility(
+                    visible = !isFullscreen,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
                     modifier = Modifier
                         .align(Alignment.BottomStart)
                         .navigationBarsPadding()
                         .padding(start = 16.dp, end = 88.dp, bottom = 104.dp)
                 ) {
-                    Text(
-                        text = if (category == VaultCategory.NSFW) "Private clip" else reel.title,
-                        style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
-                        color = VaultColors.TextPrimary,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                    Spacer(modifier = Modifier.height(4.dp))
-                    Text(
-                        text = buildString {
-                            append(reel.platform)
-                            if (reel.durationMs > 0L) {
+                    Column {
+                        Text(
+                            text = if (category == VaultCategory.NSFW) "Private clip" else reel.title,
+                            style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                            color = VaultColors.TextPrimary,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Spacer(modifier = Modifier.height(4.dp))
+                        Text(
+                            text = buildString {
+                                append(reel.platform)
+                                if (reel.durationMs > 0L) {
+                                    append("  •  ")
+                                    append(FormatUtils.formatDuration(reel.durationMs))
+                                }
                                 append("  •  ")
-                                append(FormatUtils.formatDuration(reel.durationMs))
-                            }
-                            append("  •  ")
-                            append(FormatUtils.formatBytes(reel.fileSizeBytes))
-                        },
-                        style = MaterialTheme.typography.labelMedium,
-                        color = VaultColors.TextSecondary
-                    )
+                                append(FormatUtils.formatBytes(reel.fileSizeBytes))
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VaultColors.TextSecondary
+                        )
+                    }
                 }
 
-                // Right-side minimal Liquid Glass action rail
-                Column(
+                // Right-side minimal Liquid Glass action rail (hidden in full-screen mode)
+                AnimatedVisibility(
+                    visible = !isFullscreen,
+                    enter = fadeIn(),
+                    exit = fadeOut(),
                     modifier = Modifier
                         .align(Alignment.BottomEnd)
                         .navigationBarsPadding()
-                        .padding(end = 14.dp, bottom = 104.dp),
-                    horizontalAlignment = Alignment.CenterHorizontally,
-                    verticalArrangement = Arrangement.spacedBy(14.dp)
+                        .padding(end = 14.dp, bottom = 104.dp)
                 ) {
-                    // 1. Favorite
-                    LiquidGlassIconButton(
-                        onClick = { onToggleFavorite(reel) },
-                        size = 46.dp,
-                        fillColor = VaultColors.GlassFillSubtle
+                    Column(
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(14.dp)
                     ) {
-                        Icon(
-                            imageVector = if (reel.isFavorite) Icons.Rounded.Favorite
-                            else Icons.Rounded.FavoriteBorder,
-                            contentDescription = "Favorite",
-                            tint = if (reel.isFavorite) VaultColors.FavoriteHeart else VaultColors.TextPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                        LiquidGlassIconButton(
+                            onClick = { onToggleFavorite(reel) },
+                            size = 46.dp,
+                            fillColor = VaultColors.GlassFillSubtle
+                        ) {
+                            Icon(
+                                imageVector = if (reel.isFavorite) Icons.Rounded.Favorite
+                                else Icons.Rounded.FavoriteBorder,
+                                contentDescription = "Favorite",
+                                tint = if (reel.isFavorite) VaultColors.FavoriteHeart else VaultColors.TextPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
 
-                    // 2. Save to Gallery (explicit on-demand MediaStore export)
-                    LiquidGlassIconButton(
-                        onClick = {
-                            if (category == VaultCategory.NSFW) {
-                                exportConfirmAction = { onSaveToGallery(reel) }
-                            } else {
-                                onSaveToGallery(reel)
-                            }
-                        },
-                        size = 46.dp,
-                        fillColor = VaultColors.GlassFillSubtle,
-                        borderColor = if (reel.savedToGallery) VaultColors.SavedCheck.copy(alpha = 0.55f)
-                        else VaultColors.GlassBorder
-                    ) {
-                        Icon(
-                            imageVector = if (reel.savedToGallery) Icons.Rounded.Check
-                            else Icons.Rounded.Download,
-                            contentDescription = "Save to Gallery",
-                            tint = if (reel.savedToGallery) VaultColors.SavedCheck else VaultColors.TextPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                        LiquidGlassIconButton(
+                            onClick = {
+                                if (category == VaultCategory.NSFW) {
+                                    exportConfirmAction = { onSaveToGallery(reel) }
+                                } else {
+                                    onSaveToGallery(reel)
+                                }
+                            },
+                            size = 46.dp,
+                            fillColor = VaultColors.GlassFillSubtle,
+                            borderColor = if (reel.savedToGallery) {
+                                VaultColors.SavedCheck.copy(alpha = 0.55f)
+                            } else null
+                        ) {
+                            Icon(
+                                imageVector = if (reel.savedToGallery) Icons.Rounded.Check
+                                else Icons.Rounded.Download,
+                                contentDescription = "Save to Gallery",
+                                tint = if (reel.savedToGallery) VaultColors.SavedCheck else VaultColors.TextPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
 
-                    // 3. Move Category (SFW <-> NSFW)
-                    LiquidGlassIconButton(
-                        onClick = { onMoveCategory(reel) },
-                        size = 46.dp,
-                        fillColor = VaultColors.GlassFillSubtle
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.SwapHoriz,
-                            contentDescription = "Move Category",
-                            tint = VaultColors.TextPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
+                        LiquidGlassIconButton(
+                            onClick = { onMoveCategory(reel) },
+                            size = 46.dp,
+                            fillColor = VaultColors.GlassFillSubtle
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.SwapHoriz,
+                                contentDescription = "Move Category",
+                                tint = VaultColors.TextPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
 
-                    // 4. More Menu (...)
-                    LiquidGlassIconButton(
-                        onClick = { menuReel = reel },
-                        size = 46.dp,
-                        fillColor = VaultColors.GlassFillSubtle
-                    ) {
-                        Icon(
-                            imageVector = Icons.Rounded.MoreHoriz,
-                            contentDescription = "More",
-                            tint = VaultColors.TextPrimary,
-                            modifier = Modifier.size(22.dp)
-                        )
+                        LiquidGlassIconButton(
+                            onClick = { menuReel = reel },
+                            size = 46.dp,
+                            fillColor = VaultColors.GlassFillSubtle
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MoreHoriz,
+                                contentDescription = "More",
+                                tint = VaultColors.TextPrimary,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
                     }
                 }
             }
         }
 
-        // Subtle Top-Right Controls: Loop / Auto-Next & Grid toggle
+        // Top Bar: Back to Grid + Loop/Auto-Next + Compact Full-Screen Toggle
         Row(
             modifier = Modifier
-                .align(Alignment.TopEnd)
+                .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 12.dp, end = 14.dp),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                .fillMaxWidth()
+                .padding(top = 12.dp, start = 14.dp, end = 14.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
-            LiquidGlassIconButton(
-                onClick = onToggleAutoNext,
-                size = 38.dp,
-                fillColor = VaultColors.GlassFillSubtle
-            ) {
-                Icon(
-                    imageVector = if (autoNext) Icons.Rounded.SkipNext else Icons.Rounded.RepeatOne,
-                    contentDescription = if (autoNext) "Auto-Next" else "Loop",
-                    tint = VaultColors.TextPrimary,
-                    modifier = Modifier.size(19.dp)
-                )
+            AnimatedVisibility(visible = !isFullscreen, enter = fadeIn(), exit = fadeOut()) {
+                LiquidGlassIconButton(
+                    onClick = onBackToGrid,
+                    size = 38.dp,
+                    fillColor = VaultColors.GlassFillSubtle
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.ArrowBack,
+                        contentDescription = "Back to Grid",
+                        tint = VaultColors.TextPrimary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
-            LiquidGlassIconButton(
-                onClick = onOpenGrid,
-                size = 38.dp,
-                fillColor = VaultColors.GlassFillSubtle
-            ) {
-                Icon(
-                    imageVector = Icons.Rounded.GridView,
-                    contentDescription = "Grid View",
-                    tint = VaultColors.TextPrimary,
-                    modifier = Modifier.size(18.dp)
-                )
+
+            if (isFullscreen) {
+                Spacer(modifier = Modifier.width(1.dp))
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                AnimatedVisibility(visible = !isFullscreen, enter = fadeIn(), exit = fadeOut()) {
+                    LiquidGlassIconButton(
+                        onClick = onToggleAutoNext,
+                        size = 38.dp,
+                        fillColor = VaultColors.GlassFillSubtle
+                    ) {
+                        Icon(
+                            imageVector = if (autoNext) Icons.Rounded.SkipNext else Icons.Rounded.RepeatOne,
+                            contentDescription = if (autoNext) "Auto-Next" else "Loop",
+                            tint = VaultColors.TextPrimary,
+                            modifier = Modifier.size(19.dp)
+                        )
+                    }
+                }
+                // Compact top-right Full-Screen toggle icon (always reachable)
+                LiquidGlassIconButton(
+                    onClick = onToggleFullscreen,
+                    size = 38.dp,
+                    fillColor = VaultColors.GlassFillSubtle
+                ) {
+                    Icon(
+                        imageVector = if (isFullscreen) Icons.Rounded.FullscreenExit
+                        else Icons.Rounded.Fullscreen,
+                        contentDescription = if (isFullscreen) "Exit Full Screen" else "Full Screen",
+                        tint = VaultColors.TextPrimary,
+                        modifier = Modifier.size(19.dp)
+                    )
+                }
             }
         }
 
@@ -499,8 +621,7 @@ fun VaultFeedScreen(
         ) {
             LiquidGlassSurface(
                 shape = RoundedCornerShape(16.dp),
-                fillColor = VaultColors.GlassFillStrong,
-                modifier = Modifier.padding(horizontal = 4.dp)
+                fillColor = VaultColors.GlassFillStrong
             ) {
                 Row(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -522,7 +643,7 @@ fun VaultFeedScreen(
             }
         }
 
-        // Center Mute/Unmute glass pulse
+        // Mute/Unmute feedback
         AnimatedVisibility(
             visible = showMuteIndicator,
             enter = fadeIn(),
@@ -568,7 +689,7 @@ fun VaultFeedScreen(
             )
         }
 
-        // Scrubbable bottom hairline progress bar positioned cleanly above dock
+        // Scrubbable bottom hairline progress bar (hidden in full-screen mode)
         val activeFraction = if (isScrubbing) {
             scrubFraction
         } else if (durationMs > 0L) {
@@ -577,62 +698,68 @@ fun VaultFeedScreen(
             0f
         }
 
-        Box(
+        AnimatedVisibility(
+            visible = !isFullscreen,
+            enter = fadeIn(),
+            exit = fadeOut(),
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .navigationBarsPadding()
                 .padding(horizontal = 18.dp)
                 .padding(bottom = 82.dp)
-                .fillMaxWidth()
-                .height(22.dp)
-                .pointerInput(durationMs) {
-                    detectTapGestures { offset ->
-                        if (durationMs > 0L) {
-                            val f = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                            player.seekTo((f * durationMs).toLong())
-                            positionMs = (f * durationMs).toLong()
-                        }
-                    }
-                }
-                .pointerInput(durationMs) {
-                    detectHorizontalDragGestures(
-                        onDragStart = { offset ->
-                            isScrubbing = true
-                            scrubFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        },
-                        onDragEnd = {
-                            if (durationMs > 0L) {
-                                val target = (scrubFraction * durationMs).toLong()
-                                player.seekTo(target)
-                                positionMs = target
-                            }
-                            isScrubbing = false
-                        },
-                        onDragCancel = { isScrubbing = false },
-                        onHorizontalDrag = { change, _ ->
-                            scrubFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
-                        }
-                    )
-                },
-            contentAlignment = Alignment.Center
         ) {
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(if (isScrubbing) 4.dp else 2.dp)
-                    .background(Color.White.copy(alpha = 0.22f), CircleShape)
+                    .height(22.dp)
+                    .pointerInput(durationMs) {
+                        detectTapGestures { offset ->
+                            if (durationMs > 0L) {
+                                val f = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                                player.seekTo((f * durationMs).toLong())
+                                positionMs = (f * durationMs).toLong()
+                            }
+                        }
+                    }
+                    .pointerInput(durationMs) {
+                        detectHorizontalDragGestures(
+                            onDragStart = { offset ->
+                                isScrubbing = true
+                                scrubFraction = (offset.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            },
+                            onDragEnd = {
+                                if (durationMs > 0L) {
+                                    val target = (scrubFraction * durationMs).toLong()
+                                    player.seekTo(target)
+                                    positionMs = target
+                                }
+                                isScrubbing = false
+                            },
+                            onDragCancel = { isScrubbing = false },
+                            onHorizontalDrag = { change, _ ->
+                                scrubFraction = (change.position.x / size.width.toFloat()).coerceIn(0f, 1f)
+                            }
+                        )
+                    },
+                contentAlignment = Alignment.Center
             ) {
                 Box(
                     modifier = Modifier
-                        .fillMaxWidth(activeFraction)
-                        .fillMaxHeight()
-                        .background(Color.White.copy(alpha = 0.92f), CircleShape)
-                )
+                        .fillMaxWidth()
+                        .height(if (isScrubbing) 4.dp else 2.dp)
+                        .background(Color.White.copy(alpha = 0.22f), CircleShape)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(activeFraction)
+                            .fillMaxHeight()
+                            .background(Color.White.copy(alpha = 0.92f), CircleShape)
+                    )
+                }
             }
         }
     }
 
-    // Overflow '...' Liquid Glass Bottom Sheet
     menuReel?.let { reel ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -649,7 +776,7 @@ fun VaultFeedScreen(
                     .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                SheetActionItem(
+                FeedSheetActionItem(
                     icon = Icons.Rounded.Image,
                     label = "Save Current Frame (PNG)",
                     onClick = {
@@ -658,7 +785,7 @@ fun VaultFeedScreen(
                         onSaveFramePng(reel, pos)
                     }
                 )
-                SheetActionItem(
+                FeedSheetActionItem(
                     icon = Icons.Rounded.Audiotrack,
                     label = "Extract Audio (.m4a)",
                     onClick = {
@@ -666,7 +793,7 @@ fun VaultFeedScreen(
                         onExtractAudioM4a(reel)
                     }
                 )
-                SheetActionItem(
+                FeedSheetActionItem(
                     icon = Icons.Rounded.Download,
                     label = "Export & Remove from Vault",
                     onClick = {
@@ -678,7 +805,7 @@ fun VaultFeedScreen(
                         }
                     }
                 )
-                SheetActionItem(
+                FeedSheetActionItem(
                     icon = Icons.Rounded.OpenInBrowser,
                     label = "Open Original URL",
                     onClick = {
@@ -688,7 +815,7 @@ fun VaultFeedScreen(
                         }
                     }
                 )
-                SheetActionItem(
+                FeedSheetActionItem(
                     icon = Icons.Rounded.DeleteOutline,
                     label = "Delete from Vault",
                     tint = VaultColors.SubtleDanger,
@@ -705,7 +832,7 @@ fun VaultFeedScreen(
     exportConfirmAction?.let { action ->
         GlassConfirmDialog(
             title = "Export private clip?",
-            message = "This copies the video into public Movies/ReelVault where Gallery apps can see it.",
+            message = "This copies the exact original file into public Movies/ReelVault.",
             confirmLabel = "Export",
             onCancel = { exportConfirmAction = null },
             onConfirm = {
@@ -731,7 +858,7 @@ fun VaultFeedScreen(
 }
 
 @Composable
-private fun SheetActionItem(
+private fun FeedSheetActionItem(
     icon: ImageVector,
     label: String,
     tint: Color = VaultColors.TextPrimary,

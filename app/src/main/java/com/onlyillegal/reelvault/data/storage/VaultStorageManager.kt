@@ -13,6 +13,7 @@ import android.net.Uri
 import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
+import com.onlyillegal.reelvault.data.db.MediaType
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import kotlinx.coroutines.Dispatchers
@@ -24,16 +25,21 @@ import java.nio.ByteBuffer
 
 data class StorageUsage(
     val sfwBytes: Long,
-    val sfwCount: Int,
+    val sfwVideoCount: Int,
+    val sfwPhotoCount: Int,
     val nsfwBytes: Long,
-    val nsfwCount: Int,
+    val nsfwVideoCount: Int,
+    val nsfwPhotoCount: Int,
     val tempBytes: Long
 ) {
+    val sfwCount: Int get() = sfwVideoCount + sfwPhotoCount
+    val nsfwCount: Int get() = nsfwVideoCount + nsfwPhotoCount
     val totalBytes: Long get() = sfwBytes + nsfwBytes + tempBytes
 }
 
 /**
  * Manages strictly gallery-invisible app-private storage inside filesDir/vault/.
+ * Preserves exact original downloaded quality for videos, photos, and multi-photo carousels.
  * Zero writes occur to MediaStore, DCIM, or Movies unless the user explicitly exports.
  */
 class VaultStorageManager(private val context: Context) {
@@ -81,13 +87,21 @@ class VaultStorageManager(private val context: Context) {
     fun thumbsDir(category: VaultCategory): File =
         File(categoryDir(category), ".thumbs").also { ensureDir(it) }
 
-    fun videoFileFor(category: VaultCategory, id: String): File =
-        File(categoryDir(category), "$id.mp4")
+    fun videoFileFor(category: VaultCategory, id: String, ext: String = "mp4"): File =
+        File(categoryDir(category), "$id.${ext.lowercase().ifBlank { "mp4" }}")
+
+    fun photoFileFor(category: VaultCategory, id: String, index: Int = 0, ext: String = "jpg"): File {
+        val cleanExt = ext.lowercase().ifBlank { "jpg" }
+        val suffix = if (index == 0) "" else "_$index"
+        return File(categoryDir(category), "$id$suffix.$cleanExt")
+    }
 
     fun thumbFileFor(category: VaultCategory, id: String): File =
         File(thumbsDir(category), "$id.jpg")
 
     fun hasCookies(): Boolean = cookiesFile.exists() && cookiesFile.length() > 10L
+
+    fun readCookies(): String = if (cookiesFile.exists()) cookiesFile.readText() else ""
 
     fun saveCookies(content: String) {
         ensureVaultStructure()
@@ -99,22 +113,34 @@ class VaultStorageManager(private val context: Context) {
     }
 
     /**
-     * Atomically moves video and thumbnail files between sfw/ and nsfw/ directories.
+     * Atomically moves all media files (video, single photo, or carousel slides) and thumbnail
+     * between sfw/ and nsfw/ directories. Returns (newPrimaryPath, newThumbPath, newCarouselPaths).
      */
     suspend fun moveClipFiles(
         entity: ReelEntity,
         targetCategory: VaultCategory
-    ): Pair<String, String> = withContext(Dispatchers.IO) {
-        val srcVideo = File(entity.localVideoPath)
-        val dstVideo = videoFileFor(targetCategory, entity.id)
-        moveFileSafely(srcVideo, dstVideo)
+    ): Triple<String, String, String> = withContext(Dispatchers.IO) {
+        val targetDir = categoryDir(targetCategory)
+        val srcPaths = entity.allMediaPaths()
+        val movedPaths = srcPaths.map { path ->
+            val src = File(path)
+            val dst = File(targetDir, src.name)
+            moveFileSafely(src, dst)
+            dst.absolutePath
+        }
 
         val srcThumb = File(entity.thumbPath)
-        val dstThumb = thumbFileFor(targetCategory, entity.id)
-        if (srcThumb.exists()) {
-            moveFileSafely(srcThumb, dstThumb)
+        val dstThumb = if (entity.mediaType == MediaType.PHOTO && entity.thumbPath == entity.localVideoPath) {
+            File(movedPaths.firstOrNull() ?: entity.thumbPath)
+        } else {
+            thumbFileFor(targetCategory, entity.id).also { dst ->
+                if (srcThumb.exists()) moveFileSafely(srcThumb, dst)
+            }
         }
-        dstVideo.absolutePath to dstThumb.absolutePath
+
+        val newPrimary = movedPaths.firstOrNull() ?: entity.localVideoPath
+        val newCarousel = if (movedPaths.size > 1) movedPaths.joinToString("|") else ""
+        Triple(newPrimary, dstThumb.absolutePath, newCarousel)
     }
 
     private fun moveFileSafely(src: File, dst: File) {
@@ -128,7 +154,9 @@ class VaultStorageManager(private val context: Context) {
     }
 
     suspend fun deleteClipFiles(entity: ReelEntity) = withContext(Dispatchers.IO) {
-        runCatching { File(entity.localVideoPath).takeIf { it.exists() }?.delete() }
+        entity.allMediaPaths().forEach { path ->
+            runCatching { File(path).takeIf { it.exists() }?.delete() }
+        }
         runCatching { File(entity.thumbPath).takeIf { it.exists() }?.delete() }
     }
 
@@ -139,13 +167,19 @@ class VaultStorageManager(private val context: Context) {
     }
 
     suspend fun calculateStorageUsage(): StorageUsage = withContext(Dispatchers.IO) {
-        val sfwFiles = sfwDir.listFiles { f -> f.isFile && f.extension.equals("mp4", true) } ?: emptyArray()
-        val nsfwFiles = nsfwDir.listFiles { f -> f.isFile && f.extension.equals("mp4", true) } ?: emptyArray()
+        val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v")
+        val photoExts = setOf("jpg", "jpeg", "png", "webp", "heic", "gif")
+
+        val sfwFiles = sfwDir.listFiles { f -> f.isFile } ?: emptyArray()
+        val nsfwFiles = nsfwDir.listFiles { f -> f.isFile } ?: emptyArray()
+
         StorageUsage(
             sfwBytes = directorySize(sfwDir),
-            sfwCount = sfwFiles.size,
+            sfwVideoCount = sfwFiles.count { it.extension.lowercase() in videoExts },
+            sfwPhotoCount = sfwFiles.count { it.extension.lowercase() in photoExts },
             nsfwBytes = directorySize(nsfwDir),
-            nsfwCount = nsfwFiles.size,
+            nsfwVideoCount = nsfwFiles.count { it.extension.lowercase() in videoExts },
+            nsfwPhotoCount = nsfwFiles.count { it.extension.lowercase() in photoExts },
             tempBytes = directorySize(tempDir)
         )
     }
@@ -156,7 +190,7 @@ class VaultStorageManager(private val context: Context) {
     }
 
     /**
-     * Generates a cached JPEG thumbnail if yt-dlp did not produce one (e.g., direct .mp4 URL).
+     * Generates a cached JPEG thumbnail for videos if yt-dlp did not produce one.
      */
     suspend fun generateThumbnailIfNeeded(videoFile: File, targetThumb: File): File =
         withContext(Dispatchers.IO) {
@@ -171,12 +205,12 @@ class VaultStorageManager(private val context: Context) {
                     ?: retriever.getFrameAtTime(0L)
                 if (frame != null) {
                     FileOutputStream(targetThumb).use { out ->
-                        frame.compress(Bitmap.CompressFormat.JPEG, 85, out)
+                        frame.compress(Bitmap.CompressFormat.JPEG, 88, out)
                     }
                     frame.recycle()
                 }
             } catch (_: Throwable) {
-                // Thumbnail extraction is best-effort
+                // Best-effort thumbnail
             } finally {
                 runCatching { retriever.release() }
             }
@@ -196,68 +230,150 @@ class VaultStorageManager(private val context: Context) {
     }
 
     /**
-     * Explicitly copies an offline vault video to public MediaStore (Movies/ReelVault/).
-     * Uses IS_PENDING on API 29+ requiring zero storage permissions.
+     * Exports the exact untouched original file(s) of a video, photo, or carousel to MediaStore.
+     * Videos go to Movies/ReelVault; Photos go to Pictures/ReelVault. Zero re-encoding or compression.
      */
-    suspend fun exportVideoToGallery(entity: ReelEntity): Result<Uri> = withContext(Dispatchers.IO) {
+    suspend fun exportMediaToGallery(entity: ReelEntity): Result<Int> = withContext(Dispatchers.IO) {
         runCatching {
-            val src = File(entity.localVideoPath)
-            require(src.exists()) { "Video file not found in vault" }
+            val paths = entity.allMediaPaths().filter { File(it).exists() }
+            require(paths.isNotEmpty()) { "Media file not found in vault" }
 
-            val safeName = sanitizeFilename(
-                if (entity.category == VaultCategory.NSFW) "vault_clip_${entity.id.take(8)}"
-                else entity.title.ifBlank { "reel_${entity.id.take(8)}" }
-            )
-            val displayName = "${safeName}_${entity.id.take(6)}.mp4"
-
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                val resolver = context.contentResolver
-                val values = ContentValues().apply {
-                    put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
-                    put(MediaStore.Video.Media.MIME_TYPE, "video/mp4")
-                    put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/ReelVault")
-                    put(MediaStore.Video.Media.IS_PENDING, 1)
-                }
-                val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
-                    ?: error("Could not create MediaStore video entry")
-
-                try {
-                    resolver.openOutputStream(uri)?.use { out ->
-                        FileInputStream(src).use { input ->
-                            input.copyTo(out, bufferSize = 64 * 1024)
-                        }
-                    } ?: error("Could not open MediaStore output stream")
-
-                    val complete = ContentValues().apply {
-                        put(MediaStore.Video.Media.IS_PENDING, 0)
-                    }
-                    resolver.update(uri, complete, null, null)
-                    uri
-                } catch (t: Throwable) {
-                    resolver.delete(uri, null, null)
-                    throw t
-                }
-            } else {
-                @Suppress("DEPRECATION")
-                val moviesDir = File(
-                    Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
-                    "ReelVault"
-                ).apply { mkdirs() }
-                val outFile = File(moviesDir, displayName)
-                src.copyTo(outFile, overwrite = true)
-                MediaScannerConnection.scanFile(
-                    context,
-                    arrayOf(outFile.absolutePath),
-                    arrayOf("video/mp4"),
-                    null
+            var exported = 0
+            paths.forEachIndexed { idx, path ->
+                val src = File(path)
+                val isVideo = entity.mediaType == MediaType.VIDEO ||
+                    src.extension.lowercase() in setOf("mp4", "mkv", "webm", "mov", "m4v")
+                val baseName = sanitizeFilename(
+                    if (entity.category == VaultCategory.NSFW) "vault_clip_${entity.id.take(8)}"
+                    else entity.title.ifBlank { "reel_${entity.id.take(8)}" }
                 )
-                Uri.fromFile(outFile)
+                val slideSuffix = if (paths.size > 1) "_${idx + 1}" else ""
+                val ext = src.extension.lowercase().ifBlank { if (isVideo) "mp4" else "jpg" }
+                val displayName = "${baseName}${slideSuffix}_${entity.id.take(6)}.$ext"
+                val mimeType = resolveMimeType(ext, isVideo)
+
+                if (isVideo) {
+                    exportRawVideo(src, displayName, mimeType)
+                } else {
+                    exportRawImage(src, displayName, mimeType)
+                }
+                exported++
             }
+            exported
         }
     }
 
     /**
-     * Captures the video frame at [positionMs] and exports it as a PNG into Pictures/ReelVault.
+     * Exports a single untouched photo file (e.g., current slide in carousel viewer).
+     */
+    suspend fun exportSinglePhotoToGallery(entity: ReelEntity, slidePath: String): Result<Uri> =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val src = File(slidePath)
+                require(src.exists()) { "Photo file not found in vault" }
+                val ext = src.extension.lowercase().ifBlank { "jpg" }
+                val baseName = sanitizeFilename(
+                    if (entity.category == VaultCategory.NSFW) "vault_photo_${entity.id.take(8)}"
+                    else entity.title.ifBlank { "photo_${entity.id.take(8)}" }
+                )
+                val displayName = "${baseName}_${System.currentTimeMillis() % 10000}.$ext"
+                exportRawImage(src, displayName, resolveMimeType(ext, isVideo = false))
+            }
+        }
+
+    private fun exportRawVideo(src: File, displayName: String, mimeType: String): Uri {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Video.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Video.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Video.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MOVIES}/ReelVault")
+                put(MediaStore.Video.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create MediaStore video entry")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(src).use { it.copyTo(out, bufferSize = 64 * 1024) }
+                } ?: error("Could not open MediaStore output stream")
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.Video.Media.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+                uri
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val moviesDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MOVIES),
+                "ReelVault"
+            ).apply { mkdirs() }
+            val outFile = File(moviesDir, displayName)
+            src.copyTo(outFile, overwrite = true)
+            MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
+            Uri.fromFile(outFile)
+        }
+    }
+
+    private fun exportRawImage(src: File, displayName: String, mimeType: String): Uri {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Images.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Images.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ReelVault")
+                put(MediaStore.Images.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create MediaStore image entry")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(src).use { it.copyTo(out, bufferSize = 64 * 1024) }
+                } ?: error("Could not open MediaStore output stream")
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+                uri
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val picsDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
+                "ReelVault"
+            ).apply { mkdirs() }
+            val outFile = File(picsDir, displayName)
+            src.copyTo(outFile, overwrite = true)
+            MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
+            Uri.fromFile(outFile)
+        }
+    }
+
+    private fun resolveMimeType(ext: String, isVideo: Boolean): String = when (ext.lowercase()) {
+        "mp4", "m4v" -> "video/mp4"
+        "mkv" -> "video/x-matroska"
+        "webm" -> "video/webm"
+        "mov" -> "video/quicktime"
+        "jpg", "jpeg" -> "image/jpeg"
+        "png" -> "image/png"
+        "webp" -> "image/webp"
+        "gif" -> "image/gif"
+        "heic" -> "image/heic"
+        else -> if (isVideo) "video/mp4" else "image/jpeg"
+    }
+
+    /**
+     * Captures the video frame at [positionMs] and exports it as a lossless PNG into Pictures/ReelVault.
      */
     suspend fun saveCurrentFramePng(entity: ReelEntity, positionMs: Long): Result<Uri> =
         withContext(Dispatchers.IO) {
@@ -279,46 +395,12 @@ class VaultStorageManager(private val context: Context) {
 
                 try {
                     val name = "frame_${entity.id.take(8)}_${positionMs}.png"
-                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
-                        val resolver = context.contentResolver
-                        val values = ContentValues().apply {
-                            put(MediaStore.Images.Media.DISPLAY_NAME, name)
-                            put(MediaStore.Images.Media.MIME_TYPE, "image/png")
-                            put(MediaStore.Images.Media.RELATIVE_PATH, "${Environment.DIRECTORY_PICTURES}/ReelVault")
-                            put(MediaStore.Images.Media.IS_PENDING, 1)
-                        }
-                        val uri = resolver.insert(MediaStore.Images.Media.EXTERNAL_CONTENT_URI, values)
-                            ?: error("Could not create MediaStore image entry")
-                        try {
-                            resolver.openOutputStream(uri)?.use { out ->
-                                bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-                            } ?: error("Could not write frame PNG")
-                            resolver.update(
-                                uri,
-                                ContentValues().apply { put(MediaStore.Images.Media.IS_PENDING, 0) },
-                                null,
-                                null
-                            )
-                            uri
-                        } catch (t: Throwable) {
-                            resolver.delete(uri, null, null)
-                            throw t
-                        }
-                    } else {
-                        @Suppress("DEPRECATION")
-                        val picsDir = File(
-                            Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_PICTURES),
-                            "ReelVault"
-                        ).apply { mkdirs() }
-                        val outFile = File(picsDir, name)
-                        FileOutputStream(outFile).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
-                        MediaScannerConnection.scanFile(
-                            context,
-                            arrayOf(outFile.absolutePath),
-                            arrayOf("image/png"),
-                            null
-                        )
-                        Uri.fromFile(outFile)
+                    val tmpPng = File(tempDir, name)
+                    FileOutputStream(tmpPng).use { bitmap.compress(Bitmap.CompressFormat.PNG, 100, it) }
+                    try {
+                        exportRawImage(tmpPng, name, "image/png")
+                    } finally {
+                        tmpPng.delete()
                     }
                 } finally {
                     bitmap.recycle()
@@ -327,7 +409,7 @@ class VaultStorageManager(private val context: Context) {
         }
 
     /**
-     * Remuxes the audio track of a local vault .mp4 directly to an offline .m4a file
+     * Remuxes the audio track of a local vault video directly to an offline .m4a file
      * and publishes it under Music/ReelVault using MediaExtractor + MediaMuxer.
      */
     suspend fun extractAudioM4a(entity: ReelEntity): Result<Uri> = withContext(Dispatchers.IO) {

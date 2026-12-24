@@ -63,8 +63,12 @@ class WebViewCookieActivity : ComponentActivity() {
     private val cookieDomains = listOf(
         "https://www.reddit.com" to ".reddit.com",
         "https://old.reddit.com" to ".reddit.com",
+        "https://oauth.reddit.com" to ".reddit.com",
         "https://www.instagram.com" to ".instagram.com",
+        "https://i.instagram.com" to ".instagram.com",
         "https://www.youtube.com" to ".youtube.com",
+        "https://m.youtube.com" to ".youtube.com",
+        "https://accounts.google.com" to ".google.com",
         "https://x.com" to ".x.com",
         "https://twitter.com" to ".twitter.com"
     )

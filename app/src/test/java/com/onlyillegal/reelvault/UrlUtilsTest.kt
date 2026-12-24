@@ -24,6 +24,17 @@ class UrlUtilsTest {
         assertEquals("YouTube", UrlUtils.inferPlatform("https://youtube.com/shorts/123"))
         assertEquals("X", UrlUtils.inferPlatform("https://x.com/user/status/1"))
         assertEquals("Direct", UrlUtils.inferPlatform("https://cdn.example.com/clip.mp4?token=1"))
+        assertEquals("Direct", UrlUtils.inferPlatform("https://cdn.example.com/photo.jpg?size=orig"))
+    }
+
+    @Test
+    fun detectsDirectImagesAndPlatforms() {
+        assertTrue(UrlUtils.isDirectImageUrl("https://i.redd.it/sample.png"))
+        assertTrue(UrlUtils.isDirectImageUrl("https://example.com/img.webp?w=2048"))
+        assertFalse(UrlUtils.isDirectImageUrl("https://example.com/video.mp4"))
+        assertTrue(UrlUtils.isInstagramUrl("https://www.instagram.com/p/abc123/"))
+        assertTrue(UrlUtils.isRedditUrl("https://old.reddit.com/r/pics/comments/123/"))
+        assertTrue(UrlUtils.isYouTubeUrl("https://youtu.be/dQw4w9WgXcQ"))
     }
 
     @Test

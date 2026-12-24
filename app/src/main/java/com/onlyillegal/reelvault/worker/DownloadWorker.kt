@@ -11,8 +11,10 @@ import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.onlyillegal.reelvault.ReelVaultApp
 import com.onlyillegal.reelvault.data.db.DownloadStatus
+import com.onlyillegal.reelvault.data.db.MediaType
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
+import com.onlyillegal.reelvault.data.extractor.ExtractorException
 import kotlinx.coroutines.flow.first
 import java.io.File
 
@@ -35,7 +37,7 @@ class DownloadWorker(
         val settings = app.preferences.settingsFlow.first()
 
         ensureChannel()
-        val notificationTitle = if (category == VaultCategory.NSFW) "Private clip" else "Saving clip"
+        val notificationTitle = if (category == VaultCategory.NSFW) "Private item" else "Saving item"
         runCatching {
             setForeground(createForegroundInfo(taskId, notificationTitle, 0, indeterminate = true))
         }
@@ -45,8 +47,9 @@ class DownloadWorker(
             status = DownloadStatus.EXTRACTING,
             progress = 0f,
             etaSeconds = 0L,
-            title = if (category == VaultCategory.NSFW) "Private clip" else "",
-            errorMessage = null
+            title = if (category == VaultCategory.NSFW) "Private item" else "",
+            errorMessage = null,
+            errorLog = null
         )
 
         var lastDbUpdate = 0L
@@ -67,15 +70,15 @@ class DownloadWorker(
                 val now = System.currentTimeMillis()
                 if (now - lastDbUpdate > 300L || progress >= 0.99f) {
                     lastDbUpdate = now
-                    // Fire progress updates on non-blocking coroutine-safe path via runBlocking? No, use executor
                     app.backgroundScopeLaunch {
                         taskDao.updateProgress(
                             id = taskId,
                             status = if (progress > 0f) DownloadStatus.DOWNLOADING else DownloadStatus.EXTRACTING,
                             progress = progress,
                             etaSeconds = eta,
-                            title = if (category == VaultCategory.NSFW) "Private clip" else "",
-                            errorMessage = null
+                            title = if (category == VaultCategory.NSFW) "Private item" else "",
+                            errorMessage = null,
+                            errorLog = null
                         )
                     }
                 }
@@ -95,73 +98,116 @@ class DownloadWorker(
 
         return result.fold(
             onSuccess = { extracted ->
-                val targetVideo = storage.videoFileFor(category, taskId)
-                val targetThumb = storage.thumbFileFor(category, taskId)
+                val savedPaths = mutableListOf<String>()
+                var totalBytes = 0L
 
-                targetVideo.parentFile?.mkdirs()
-                if (targetVideo.exists()) targetVideo.delete()
-                if (!extracted.videoFile.renameTo(targetVideo)) {
-                    extracted.videoFile.copyTo(targetVideo, overwrite = true)
-                    extracted.videoFile.delete()
-                }
+                if (extracted.mediaType == MediaType.VIDEO) {
+                    val srcVideo = extracted.mediaFiles.first()
+                    val ext = srcVideo.extension.lowercase().ifBlank { "mp4" }
+                    val targetVideo = storage.videoFileFor(category, taskId, ext)
+                    moveFile(srcVideo, targetVideo)
+                    savedPaths.add(targetVideo.absolutePath)
+                    totalBytes = targetVideo.length()
 
-                if (extracted.thumbFile != null && extracted.thumbFile.exists()) {
-                    targetThumb.parentFile?.mkdirs()
-                    if (targetThumb.exists()) targetThumb.delete()
-                    if (!extracted.thumbFile.renameTo(targetThumb)) {
-                        extracted.thumbFile.copyTo(targetThumb, overwrite = true)
-                        extracted.thumbFile.delete()
+                    val targetThumb = storage.thumbFileFor(category, taskId)
+                    if (extracted.thumbFile != null && extracted.thumbFile.exists()) {
+                        moveFile(extracted.thumbFile, targetThumb)
+                    } else {
+                        storage.generateThumbnailIfNeeded(targetVideo, targetThumb)
                     }
+
+                    val finalDuration = if (extracted.durationMs > 0L) {
+                        extracted.durationMs
+                    } else {
+                        storage.readDurationMs(targetVideo)
+                    }
+
+                    reelDao.insert(
+                        ReelEntity(
+                            id = taskId,
+                            category = category,
+                            sourceUrl = url,
+                            platform = extracted.platform,
+                            title = extracted.title,
+                            localVideoPath = targetVideo.absolutePath,
+                            thumbPath = targetThumb.takeIf { it.exists() }?.absolutePath.orEmpty(),
+                            durationMs = finalDuration,
+                            fileSizeBytes = totalBytes,
+                            createdAt = System.currentTimeMillis(),
+                            mediaType = MediaType.VIDEO,
+                            carouselPaths = ""
+                        )
+                    )
                 } else {
-                    storage.generateThumbnailIfNeeded(targetVideo, targetThumb)
+                    // Photo or multi-photo carousel — keep exact untouched original files
+                    extracted.mediaFiles.forEachIndexed { idx, srcPhoto ->
+                        val ext = srcPhoto.extension.lowercase().ifBlank { "jpg" }
+                        val targetPhoto = storage.photoFileFor(category, taskId, idx, ext)
+                        moveFile(srcPhoto, targetPhoto)
+                        savedPaths.add(targetPhoto.absolutePath)
+                        totalBytes += targetPhoto.length()
+                    }
+                    val primaryPhoto = savedPaths.first()
+                    reelDao.insert(
+                        ReelEntity(
+                            id = taskId,
+                            category = category,
+                            sourceUrl = url,
+                            platform = extracted.platform,
+                            title = extracted.title,
+                            localVideoPath = primaryPhoto,
+                            thumbPath = primaryPhoto,
+                            durationMs = 0L,
+                            fileSizeBytes = totalBytes,
+                            createdAt = System.currentTimeMillis(),
+                            mediaType = MediaType.PHOTO,
+                            carouselPaths = if (savedPaths.size > 1) savedPaths.joinToString("|") else ""
+                        )
+                    )
                 }
 
-                // Clean job temp directory immediately
+                // Clean temp folder immediately
                 runCatching { File(storage.tempDir, taskId).deleteRecursively() }
-
-                val finalDuration = if (extracted.durationMs > 0L) {
-                    extracted.durationMs
-                } else {
-                    storage.readDurationMs(targetVideo)
-                }
-
-                val entity = ReelEntity(
-                    id = taskId,
-                    category = category,
-                    sourceUrl = url,
-                    platform = extracted.platform,
-                    title = extracted.title,
-                    localVideoPath = targetVideo.absolutePath,
-                    thumbPath = targetThumb.takeIf { it.exists() }?.absolutePath.orEmpty(),
-                    durationMs = finalDuration,
-                    fileSizeBytes = targetVideo.length(),
-                    createdAt = System.currentTimeMillis()
-                )
-                reelDao.insert(entity)
 
                 taskDao.updateProgress(
                     id = taskId,
                     status = DownloadStatus.COMPLETED,
                     progress = 1f,
                     etaSeconds = 0L,
-                    title = if (category == VaultCategory.NSFW) "Private clip" else extracted.title,
-                    errorMessage = null
+                    title = if (category == VaultCategory.NSFW) "Private item" else extracted.title,
+                    errorMessage = null,
+                    errorLog = null
                 )
                 Result.success()
             },
             onFailure = { error ->
                 runCatching { File(storage.tempDir, taskId).deleteRecursively() }
+                val fullLog = if (error is ExtractorException) {
+                    error.fullLog
+                } else {
+                    error.stackTraceToString().take(4000)
+                }
                 taskDao.updateProgress(
                     id = taskId,
                     status = DownloadStatus.FAILED,
                     progress = 0f,
                     etaSeconds = 0L,
-                    title = if (category == VaultCategory.NSFW) "Private clip" else "",
-                    errorMessage = error.message?.take(180) ?: "Download failed"
+                    title = if (category == VaultCategory.NSFW) "Private item" else "",
+                    errorMessage = error.message?.take(160) ?: "Download failed",
+                    errorLog = fullLog
                 )
                 Result.failure()
             }
         )
+    }
+
+    private fun moveFile(src: File, dst: File) {
+        dst.parentFile?.mkdirs()
+        if (dst.exists()) dst.delete()
+        if (!src.renameTo(dst)) {
+            src.copyTo(dst, overwrite = true)
+            src.delete()
+        }
     }
 
     private fun createForegroundInfo(
