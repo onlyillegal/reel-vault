@@ -34,6 +34,8 @@ class YtDlpVideoExtractor(
     private val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "heic")
     private val browserUserAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+    private val instagramAppUserAgent =
+        "Instagram 312.0.0.34.111 Android (33/13; 420dpi; 1080x2400; Google/google; Pixel 7; panther; panther; en_US; 552503421)"
 
     private val httpClient: OkHttpClient by lazy {
         OkHttpClient.Builder()
@@ -1282,8 +1284,12 @@ class YtDlpVideoExtractor(
             val slides = mutableListOf<IgSlide>()
             var postTitle = "Instagram post"
 
-            fun buildIgHeaders(authCookie: String?, isJson: Boolean): Map<String, String> = buildMap {
-                put("User-Agent", browserUserAgent)
+            fun buildIgHeaders(
+                authCookie: String?,
+                isJson: Boolean,
+                userAgent: String = browserUserAgent
+            ): Map<String, String> = buildMap {
+                put("User-Agent", userAgent)
                 put("Referer", "https://www.instagram.com/")
                 put("X-IG-App-ID", "936619743392459")
                 put("Accept-Language", "en-US,en;q=0.9")
@@ -1297,17 +1303,27 @@ class YtDlpVideoExtractor(
                 if (!authCookie.isNullOrBlank()) put("Cookie", authCookie)
             }
 
-            fun tryJsonEndpoint(endpointUrl: String, label: String, authCookie: String?): Boolean {
+            fun tryJsonEndpoint(
+                endpointUrl: String,
+                label: String,
+                authCookie: String?,
+                userAgent: String = browserUserAgent
+            ): Boolean {
+                // Only record failure diagnostics from authenticated attempts when cookies exist
+                val trackFailure = authCookie != null || cookieHeader.isNullOrBlank()
                 return runCatching {
                     val req = Request.Builder().url(endpointUrl).apply {
-                        buildIgHeaders(authCookie, isJson = true).forEach { (k, v) -> header(k, v) }
+                        buildIgHeaders(authCookie, isJson = true, userAgent = userAgent)
+                            .forEach { (k, v) -> header(k, v) }
                     }.build()
                     httpClient.newCall(req).execute().use { resp ->
                         val finalUrl = resp.request.url.toString()
                         val redirectInfo = formatRedirectInfo(resp)
                         val redirectedToLogin = wasRedirectedToLogin(resp)
-                        statusCodes.add(resp.code)
-                        if (redirectedToLogin) sawLoginRedirect = true
+                        if (trackFailure) {
+                            statusCodes.add(resp.code)
+                            if (redirectedToLogin) sawLoginRedirect = true
+                        }
                         val body = resp.body?.string()
                         if (redirectedToLogin) {
                             logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo (redirected to /accounts/login)")
@@ -1319,10 +1335,16 @@ class YtDlpVideoExtractor(
                         }
                         val root = JSONObject(body)
                         val media = root.optJSONObject("data")?.optJSONObject("shortcode_media")
+                            ?: root.optJSONObject("data")?.optJSONObject("xdt_api__v1__media__shortcode__web_info")
+                                ?.optJSONArray("items")?.optJSONObject(0)
                             ?: root.optJSONObject("graphql")?.optJSONObject("shortcode_media")
                             ?: root.optJSONArray("items")?.optJSONObject(0)
                             ?: run {
-                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo)")
+                                val topKeys = buildList {
+                                    val iter = root.keys()
+                                    while (iter.hasNext() && size < 20) add(iter.next())
+                                }.joinToString(",")
+                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, keys=[$topKeys])")
                                 return@use false
                             }
                         val parsed = parseInstagramMediaObject(media)
@@ -1337,7 +1359,9 @@ class YtDlpVideoExtractor(
                         false
                     }
                 }.onFailure {
-                    lastErrorMsg = it.message ?: it.javaClass.simpleName
+                    if (trackFailure) {
+                        lastErrorMsg = it.message ?: it.javaClass.simpleName
+                    }
                     logBuilder.appendLine("IG $label error: ${it.javaClass.simpleName}: ${it.message}")
                 }.getOrDefault(false)
             }
@@ -1345,22 +1369,26 @@ class YtDlpVideoExtractor(
             // 1. JSON API endpoints (authenticated first if cookies exist)
             val jsonEndpoints = buildList {
                 if (shortcode != null && isReelUrl) {
-                    add("https://www.instagram.com/reel/$shortcode/?__a=1&__d=dis" to "reel?__a=1")
+                    add(Triple("https://www.instagram.com/reel/$shortcode/?__a=1&__d=dis", "reel?__a=1", browserUserAgent))
                 }
-                add("${cleanUrl}?__a=1&__d=dis" to "?__a=1")
+                add(Triple("${cleanUrl}?__a=1&__d=dis", "?__a=1", browserUserAgent))
                 if (shortcode != null) {
                     shortcodeToMediaId(shortcode)?.let { mediaId ->
-                        add("https://i.instagram.com/api/v1/media/$mediaId/info/" to "media_info")
+                        add(Triple("https://i.instagram.com/api/v1/media/$mediaId/info/", "media_info", instagramAppUserAgent))
                     }
                     add(
-                        "https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=%7B%22shortcode%22%3A%22$shortcode%22%7D" to "graphql"
+                        Triple(
+                            "https://www.instagram.com/graphql/query/?query_hash=b3055c01b4b222b8a47dc12b090e4e64&variables=%7B%22shortcode%22%3A%22$shortcode%22%7D",
+                            "graphql",
+                            browserUserAgent
+                        )
                     )
                 }
             }
-            for ((endpoint, label) in jsonEndpoints) {
+            for ((endpoint, label, ua) in jsonEndpoints) {
                 if (slides.isNotEmpty()) break
-                if (tryJsonEndpoint(endpoint, label, cookieHeader)) break
-                if (!cookieHeader.isNullOrBlank() && tryJsonEndpoint(endpoint, "$label(no-cookie)", null)) break
+                if (tryJsonEndpoint(endpoint, label, cookieHeader, ua)) break
+                if (!cookieHeader.isNullOrBlank() && tryJsonEndpoint(endpoint, "$label(no-cookie)", null, ua)) break
             }
 
             // 2. HTML + /embed/captioned/ fallback (authenticated first, then cookie-free)
@@ -1386,6 +1414,8 @@ class YtDlpVideoExtractor(
                 for (authHeader in headerCandidates) {
                     if (slides.isNotEmpty()) break
                     val mode = if (authHeader != null) "auth" else "cookie-free"
+                    // Only record failure diagnostics from authenticated attempts when cookies exist
+                    val trackFailure = authHeader != null || cookieHeader.isNullOrBlank()
                     for (page in pages) {
                         val req = Request.Builder().url(page).apply {
                             buildIgHeaders(authHeader, isJson = false).forEach { (k, v) -> header(k, v) }
@@ -1395,9 +1425,11 @@ class YtDlpVideoExtractor(
                                 val finalUrl = resp.request.url.toString()
                                 val redirectInfo = formatRedirectInfo(resp)
                                 val redirectedToLogin = wasRedirectedToLogin(resp)
-                                statusCodes.add(resp.code)
+                                if (trackFailure) {
+                                    statusCodes.add(resp.code)
+                                    if (redirectedToLogin) sawLoginRedirect = true
+                                }
                                 if (redirectedToLogin) {
-                                    sawLoginRedirect = true
                                     logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo (redirected to /accounts/login)")
                                     return@use null
                                 }
@@ -1410,7 +1442,9 @@ class YtDlpVideoExtractor(
                                 body
                             }
                         }.onFailure {
-                            lastErrorMsg = it.message ?: it.javaClass.simpleName
+                            if (trackFailure) {
+                                lastErrorMsg = it.message ?: it.javaClass.simpleName
+                            }
                             logBuilder.appendLine("IG HTML error ($mode, $page): ${it.javaClass.simpleName}: ${it.message}")
                         }.getOrNull() ?: continue
 
@@ -1419,56 +1453,138 @@ class YtDlpVideoExtractor(
                         fun addSlideUnique(rawUrl: String, isVideo: Boolean) {
                             val clean = rawUrl.unescapeJsonUrl()
                             if (!clean.startsWith("http")) return
-                            if (clean.contains("profile_pic") || clean.contains("s150x150") ||
-                                clean.contains("s240x240") || clean.contains("s320x320") ||
-                                clean.contains("static.cdninstagram.com")
-                            ) return
+                            if (!isVideo && !isAllowedIgMediaUrl(clean)) return
                             val pathKey = runCatching { URI(clean).path }.getOrNull() ?: clean
                             if (seenPaths.add(pathKey)) {
                                 slides.add(IgSlide(clean, isVideo))
                             }
                         }
 
-                        // A. Try parsing embedded shortcode_media JSON directly if present in HTML/embed script
-                        val embeddedJson = Regex("""gql_data["']?\s*[:=]\s*(\{.*?"shortcode_media".*?\})\s*[;,<]""")
-                            .find(html)?.groupValues?.getOrNull(1)
-                            ?: Regex("""window\.__additionalDataLoaded\([^,]+,\s*(\{.*?"shortcode_media".*?\})\s*\);""")
+                        // A. Scan all <script type="application/json"...>...</script> SSR blocks
+                        val scriptJsonRegex = Regex(
+                            """<script[^>]*type=["']application/json["'][^>]*>(.*?)</script>""",
+                            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+                        )
+                        val scriptBlocks = scriptJsonRegex.findAll(html).map { it.groupValues[1] }.toList()
+                        var parsedBlockCount = 0
+                        var fallbackCandidateMedia: JSONObject? = null
+                        for ((blockIdx, rawBlock) in scriptBlocks.withIndex()) {
+                            if (!rawBlock.contains("carousel_media") &&
+                                !rawBlock.contains("edge_sidecar_to_children") &&
+                                !rawBlock.contains("image_versions2") &&
+                                !rawBlock.contains("video_versions") &&
+                                !rawBlock.contains("display_url") &&
+                                !rawBlock.contains("display_uri")
+                            ) {
+                                continue
+                            }
+                            parsedBlockCount++
+                            val rootObj = runCatching { JSONObject(rawBlock.trim()) }.getOrNull() ?: continue
+                            val exactMatch = if (shortcode != null) {
+                                findInstagramMediaInJson(rootObj, shortcode, requireShortcodeMatch = true)
+                            } else {
+                                null
+                            }
+                            if (exactMatch != null) {
+                                val parsed = parseInstagramMediaObject(exactMatch)
+                                if (parsed.first.isNotEmpty()) {
+                                    slides.clear()
+                                    slides.addAll(parsed.first)
+                                    if (parsed.second.isNotBlank()) postTitle = parsed.second
+                                    logBuilder.appendLine(
+                                        "IG SSR JSON matched shortcode=$shortcode in script[$blockIdx]: ${slides.size} slide(s)"
+                                    )
+                                    break
+                                }
+                            } else if (fallbackCandidateMedia == null) {
+                                fallbackCandidateMedia = findInstagramMediaInJson(
+                                    rootObj,
+                                    shortcode,
+                                    requireShortcodeMatch = false
+                                )
+                            }
+                        }
+                        if (slides.isEmpty() && fallbackCandidateMedia != null) {
+                            val parsed = parseInstagramMediaObject(fallbackCandidateMedia)
+                            if (parsed.first.isNotEmpty()) {
+                                slides.clear()
+                                slides.addAll(parsed.first)
+                                if (parsed.second.isNotBlank()) postTitle = parsed.second
+                                logBuilder.appendLine(
+                                    "IG SSR JSON fallback matched (scanned ${scriptBlocks.size} scripts, parsed $parsedBlockCount): ${slides.size} slide(s)"
+                                )
+                            }
+                        } else if (slides.isEmpty() && scriptBlocks.isNotEmpty()) {
+                            logBuilder.appendLine(
+                                "IG SSR JSON scanned ${scriptBlocks.size} script block(s) ($parsedBlockCount candidate JSON): 0 media matched"
+                            )
+                        }
+
+                        // B. Try parsing embedded shortcode_media JSON directly if present in HTML/embed script
+                        if (slides.isEmpty()) {
+                            val embeddedJson = Regex("""gql_data["']?\s*[:=]\s*(\{.*?"shortcode_media".*?\})\s*[;,<]""")
                                 .find(html)?.groupValues?.getOrNull(1)
-                        if (embeddedJson != null) {
-                            runCatching {
-                                val obj = JSONObject(embeddedJson)
-                                val media = obj.optJSONObject("graphql")?.optJSONObject("shortcode_media")
-                                    ?: obj.optJSONObject("shortcode_media")
-                                if (media != null) {
-                                    val parsed = parseInstagramMediaObject(media)
-                                    if (parsed.first.isNotEmpty()) {
-                                        slides.clear()
-                                        slides.addAll(parsed.first)
-                                        if (parsed.second.isNotBlank()) postTitle = parsed.second
+                                ?: Regex("""window\.__additionalDataLoaded\([^,]+,\s*(\{.*?"shortcode_media".*?\})\s*\);""")
+                                    .find(html)?.groupValues?.getOrNull(1)
+                            if (embeddedJson != null) {
+                                runCatching {
+                                    val obj = JSONObject(embeddedJson)
+                                    val media = obj.optJSONObject("graphql")?.optJSONObject("shortcode_media")
+                                        ?: obj.optJSONObject("shortcode_media")
+                                    if (media != null) {
+                                        val parsed = parseInstagramMediaObject(media)
+                                        if (parsed.first.isNotEmpty()) {
+                                            slides.clear()
+                                            slides.addAll(parsed.first)
+                                            if (parsed.second.isNotBlank()) postTitle = parsed.second
+                                        }
                                     }
                                 }
                             }
                         }
 
-                        // B. Fallback regex extraction preserving slide order (videos + full-res images)
+                        // C. Fallback regex extraction preserving slide order (videos + full-res images)
                         if (slides.isEmpty()) {
                             Regex(""""video_url"\s*:\s*"(https?:[^"]+)"""").findAll(html).forEach { m ->
                                 addSlideUnique(m.groupValues[1], isVideo = true)
                             }
-                            Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""").findAll(html).forEach { m ->
+                            val displayUrlMatches = Regex(""""display_url"\s*:\s*"(https?:[^"]+)"""")
+                                .findAll(html).toList()
+                            displayUrlMatches.forEach { m ->
                                 addSlideUnique(m.groupValues[1], isVideo = false)
                             }
-                            if (slides.isEmpty()) {
-                                Regex(""""image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*\[\s*\{([^}]+)\}""")
-                                    .findAll(html).forEach { m ->
-                                        Regex(""""url"\s*:\s*"(https?:[^"]+)"""").find(m.groupValues[1])
-                                            ?.groupValues?.getOrNull(1)
-                                            ?.let { addSlideUnique(it, isVideo = false) }
-                                    }
+                            if (displayUrlMatches.isEmpty()) {
+                                Regex(""""display_uri"\s*:\s*"(https?:[^"]+)"""").findAll(html).forEach { m ->
+                                    addSlideUnique(m.groupValues[1], isVideo = false)
+                                }
                             }
                             if (slides.isEmpty()) {
-                                Regex(""""candidates"\s*:\s*\[\s*\{\s*"width"\s*:\s*\d+\s*,\s*"height"\s*:\s*\d+\s*,\s*"url"\s*:\s*"(https?:[^"]+)"""")
-                                    .findAll(html).forEach { m -> addSlideUnique(m.groupValues[1], isVideo = false) }
+                                val urlRegex = Regex(""""url"\s*:\s*"(https?:[^"]+)"""")
+                                val widthRegex = Regex(""""width"\s*:\s*(\d+)""")
+                                val heightRegex = Regex(""""height"\s*:\s*(\d+)""")
+                                for (candidatesBody in extractCandidateArrayBodies(html)) {
+                                    var bestUrl: String? = null
+                                    var bestArea = -1L
+                                    for (objMatch in Regex("""\{([^}]+)\}""").findAll(candidatesBody)) {
+                                        val objText = objMatch.groupValues[1]
+                                        val rawUrl = urlRegex.find(objText)?.groupValues?.getOrNull(1) ?: continue
+                                        val cleanUrl = rawUrl.unescapeJsonUrl()
+                                        if (!isAllowedIgMediaUrl(cleanUrl)) continue
+                                        val w = widthRegex.find(objText)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                                        val h = heightRegex.find(objText)?.groupValues?.getOrNull(1)?.toLongOrNull() ?: 0L
+                                        val area = w * h
+                                        if (bestUrl == null || area > bestArea) {
+                                            bestArea = area
+                                            bestUrl = cleanUrl
+                                        }
+                                    }
+                                    if (bestUrl == null) {
+                                        bestUrl = urlRegex.findAll(candidatesBody)
+                                            .map { it.groupValues[1].unescapeJsonUrl() }
+                                            .firstOrNull { isAllowedIgMediaUrl(it) }
+                                    }
+                                    if (bestUrl != null) addSlideUnique(bestUrl, isVideo = false)
+                                }
                             }
                             if (slides.isEmpty()) {
                                 val srcsetPatterns = listOf(
@@ -1523,19 +1639,24 @@ class YtDlpVideoExtractor(
                     0L,
                     "Downloading $label ${idx + 1}/${slideList.size}"
                 )
+                val slideUrl = slide.url.unescapeJsonUrl()
                 val defaultExt = if (slide.isVideo) "mp4" else "jpg"
-                val ext = UrlUtils.inferExtensionFromUrl(slide.url, defaultExt)
+                val ext = UrlUtils.inferExtensionFromUrl(slideUrl, defaultExt)
                 val suffix = if (idx == 0) "" else "_$idx"
                 val outFile = File(jobDir, "${taskId}${suffix}.$ext")
-                val ok = okHttpDownloadInstagramSlide(slide.url, outFile, cookieHeader, logBuilder) { code ->
+                var authStatusRecorded = false
+                val ok = okHttpDownloadInstagramSlide(slideUrl, outFile, cookieHeader, logBuilder) { code ->
+                    authStatusRecorded = true
                     slideStatusCodes.add(code)
-                } || (cookieHeader != null && okHttpDownloadInstagramSlide(slide.url, outFile, null, logBuilder) { code ->
-                    slideStatusCodes.add(code)
+                } || (cookieHeader != null && okHttpDownloadInstagramSlide(slideUrl, outFile, null, logBuilder) { code ->
+                    if (!authStatusRecorded) {
+                        slideStatusCodes.add(code)
+                    }
                 })
                 if (ok) {
                     downloadedFiles.add(outFile)
                 } else {
-                    logBuilder.appendLine("IG slide ${idx + 1} download failed: ${slide.url.take(100)}")
+                    logBuilder.appendLine("IG slide ${idx + 1} download failed: ${slideUrl.take(100)}")
                 }
             }
 
@@ -1568,6 +1689,125 @@ class YtDlpVideoExtractor(
         }
     }
 
+    private fun isAllowedIgMediaUrl(url: String): Boolean {
+        if (!url.startsWith("http")) return false
+        return !(url.contains("profile_pic") ||
+            url.contains("s150x150") ||
+            url.contains("s240x240") ||
+            url.contains("s320x320") ||
+            url.contains("static.cdninstagram.com"))
+    }
+
+    private fun isInstagramMediaNode(obj: JSONObject): Boolean {
+        return obj.has("carousel_media") ||
+            obj.has("edge_sidecar_to_children") ||
+            obj.has("image_versions2") ||
+            obj.has("video_versions") ||
+            obj.has("display_url") ||
+            obj.has("display_uri")
+    }
+
+    private fun extractInstagramShortcodeFromNode(obj: JSONObject): String? {
+        return obj.optString("code").takeIf { it.isNotBlank() }
+            ?: obj.optString("shortcode").takeIf { it.isNotBlank() }
+    }
+
+    private fun findInstagramMediaInJson(
+        node: Any?,
+        targetShortcode: String?,
+        requireShortcodeMatch: Boolean,
+        depth: Int = 0
+    ): JSONObject? {
+        if (node == null || depth > 40) return null
+        when (node) {
+            is JSONObject -> {
+                // Fast path: xdt_api__v1__media__shortcode__web_info.items[0]
+                node.optJSONObject("xdt_api__v1__media__shortcode__web_info")
+                    ?.optJSONArray("items")
+                    ?.let { items ->
+                        for (i in 0 until items.length()) {
+                            val item = items.optJSONObject(i) ?: continue
+                            if (!isInstagramMediaNode(item)) continue
+                            val itemCode = extractInstagramShortcodeFromNode(item)
+                            if (!requireShortcodeMatch || targetShortcode.isNullOrBlank() || itemCode == targetShortcode) {
+                                if (parseInstagramMediaObject(item).first.isNotEmpty()) return item
+                            }
+                        }
+                    }
+
+                if (isInstagramMediaNode(node)) {
+                    val nodeCode = extractInstagramShortcodeFromNode(node)
+                    val matchesTarget = !requireShortcodeMatch ||
+                        targetShortcode.isNullOrBlank() ||
+                        nodeCode == targetShortcode
+                    if (matchesTarget && parseInstagramMediaObject(node).first.isNotEmpty()) {
+                        return node
+                    }
+                }
+
+                val keys = node.keys()
+                while (keys.hasNext()) {
+                    val key = keys.next()
+                    val found = findInstagramMediaInJson(
+                        node = node.opt(key),
+                        targetShortcode = targetShortcode,
+                        requireShortcodeMatch = requireShortcodeMatch,
+                        depth = depth + 1
+                    )
+                    if (found != null) return found
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until node.length()) {
+                    val found = findInstagramMediaInJson(
+                        node = node.opt(i),
+                        targetShortcode = targetShortcode,
+                        requireShortcodeMatch = requireShortcodeMatch,
+                        depth = depth + 1
+                    )
+                    if (found != null) return found
+                }
+            }
+        }
+        return null
+    }
+
+    private fun extractCandidateArrayBodies(html: String): List<String> {
+        val result = mutableListOf<String>()
+        val keyRegex = Regex(""""candidates"\s*:\s*\[""")
+        for (match in keyRegex.findAll(html)) {
+            val startIdx = match.range.last + 1
+            var depth = 1
+            var inString = false
+            var escape = false
+            var i = startIdx
+            val limit = minOf(html.length, startIdx + 50_000)
+            while (i < limit && depth > 0) {
+                val ch = html[i]
+                if (inString) {
+                    if (escape) {
+                        escape = false
+                    } else if (ch == '\\') {
+                        escape = true
+                    } else if (ch == '"') {
+                        inString = false
+                    }
+                } else {
+                    when (ch) {
+                        '"' -> inString = true
+                        '[' -> depth++
+                        ']' -> depth--
+                    }
+                }
+                i++
+            }
+            if (depth == 0) {
+                result.add(html.substring(startIdx, i - 1))
+            }
+        }
+        return result
+    }
+
     private fun parseInstagramMediaObject(media: JSONObject): Pair<List<IgSlide>, String> {
         val slides = mutableListOf<IgSlide>()
         val title = media.optJSONObject("edge_media_to_caption")
@@ -1576,20 +1816,26 @@ class YtDlpVideoExtractor(
             ?: media.optJSONObject("caption")?.optString("text")?.take(100)
             ?: "Instagram post"
 
+        fun cleanImgUrl(raw: String?): String? =
+            raw?.unescapeJsonUrl()?.takeIf { isAllowedIgMediaUrl(it) }
+
+        fun cleanVidUrl(raw: String?): String? =
+            raw?.unescapeJsonUrl()?.takeIf { it.startsWith("http") }
+
         // 1. Mobile/web carousel_media array (exact order, preserves mixed video + photo slides)
         val carousel = media.optJSONArray("carousel_media")
         if (carousel != null && carousel.length() > 0) {
             for (i in 0 until carousel.length()) {
                 val slideObj = carousel.optJSONObject(i) ?: continue
-                val vidUrl = slideObj.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url")
-                    ?.takeIf { it.startsWith("http") }
-                    ?: slideObj.optString("video_url").takeIf { it.startsWith("http") }
+                val vidUrl = cleanVidUrl(slideObj.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url"))
+                    ?: cleanVidUrl(slideObj.optString("video_url"))
                 if (vidUrl != null) {
                     slides.add(IgSlide(vidUrl, isVideo = true))
                 } else {
-                    pickBestIgCandidateUrl(slideObj)?.let { slides.add(IgSlide(it, isVideo = false)) }
-                        ?: slideObj.optString("display_url").takeIf { it.startsWith("http") }
-                            ?.let { slides.add(IgSlide(it, isVideo = false)) }
+                    val imgUrl = pickBestIgCandidateUrl(slideObj)
+                        ?: cleanImgUrl(slideObj.optString("display_url"))
+                        ?: cleanImgUrl(slideObj.optString("display_uri"))
+                    if (imgUrl != null) slides.add(IgSlide(imgUrl, isVideo = false))
                 }
             }
             return slides to title
@@ -1600,29 +1846,29 @@ class YtDlpVideoExtractor(
         if (edges != null && edges.length() > 0) {
             for (i in 0 until edges.length()) {
                 val node = edges.optJSONObject(i)?.optJSONObject("node") ?: continue
-                val vidUrl = node.optString("video_url").takeIf { it.startsWith("http") }
-                    ?: node.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url")
-                        ?.takeIf { it.startsWith("http") }
+                val vidUrl = cleanVidUrl(node.optString("video_url"))
+                    ?: cleanVidUrl(node.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url"))
                 if (vidUrl != null) {
                     slides.add(IgSlide(vidUrl, isVideo = true))
                 } else {
-                    node.optString("display_url").takeIf { it.startsWith("http") }
-                        ?.let { slides.add(IgSlide(it, isVideo = false)) }
-                        ?: pickBestIgCandidateUrl(node)?.let { slides.add(IgSlide(it, isVideo = false)) }
+                    val imgUrl = cleanImgUrl(node.optString("display_url"))
+                        ?: cleanImgUrl(node.optString("display_uri"))
+                        ?: pickBestIgCandidateUrl(node)
+                    if (imgUrl != null) slides.add(IgSlide(imgUrl, isVideo = false))
                 }
             }
             return slides to title
         }
 
         // 3. Single video or single photo
-        val singleVideo = media.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url")
-            ?.takeIf { it.startsWith("http") }
-            ?: media.optString("video_url").takeIf { it.startsWith("http") }
+        val singleVideo = cleanVidUrl(media.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url"))
+            ?: cleanVidUrl(media.optString("video_url"))
         if (singleVideo != null) {
             slides.add(IgSlide(singleVideo, isVideo = true))
         } else {
             val singleImg = pickBestIgCandidateUrl(media)
-                ?: media.optString("display_url").takeIf { it.startsWith("http") }
+                ?: cleanImgUrl(media.optString("display_url"))
+                ?: cleanImgUrl(media.optString("display_uri"))
             if (singleImg != null) slides.add(IgSlide(singleImg, isVideo = false))
         }
         return slides to title
@@ -1636,8 +1882,9 @@ class YtDlpVideoExtractor(
         onHttpStatus: ((Int) -> Unit)? = null
     ): Boolean {
         return runCatching {
+            val cleanUrl = urlStr.unescapeJsonUrl()
             val req = Request.Builder()
-                .url(urlStr)
+                .url(cleanUrl)
                 .header("User-Agent", browserUserAgent)
                 .header("Referer", "https://www.instagram.com/")
                 .apply { if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader) }
@@ -1714,14 +1961,15 @@ class YtDlpVideoExtractor(
         var bestArea = -1L
         for (i in 0 until candidates.length()) {
             val c = candidates.optJSONObject(i) ?: continue
-            val u = c.optString("url")
+            val u = c.optString("url").unescapeJsonUrl()
+            if (!isAllowedIgMediaUrl(u)) continue
             val area = c.optLong("width", 0L) * c.optLong("height", 0L)
-            if (u.startsWith("http") && area > bestArea) {
+            if (bestUrl == null || area > bestArea) {
                 bestArea = area
                 bestUrl = u
             }
         }
-        return bestUrl ?: candidates.optJSONObject(0)?.optString("url")?.takeIf { it.startsWith("http") }
+        return bestUrl
     }
 
     private fun downloadDirectVideo(
