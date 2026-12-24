@@ -188,9 +188,26 @@ class YtDlpVideoExtractor(
                 if (redditMedia != null) return@runCatching redditMedia
             }
 
+            if (RedditFallbackHelpers.isRedgifsUrl(url)) {
+                logBuilder.appendLine("\n[Fallback] Redgifs v2 API (OkHttp)")
+                val redgifsMedia = tryDownloadRedgifs(
+                    redgifsUrl = url,
+                    jobDir = jobDir,
+                    taskId = taskId,
+                    title = filenameTitleFromUrl(url, "Redgifs video"),
+                    platform = platform,
+                    allowYtDlpFallback = false,
+                    onProgress = onProgress,
+                    log = { msg -> synchronized(logBuilder) { logBuilder.appendLine("[Redgifs] $msg") } },
+                    logBuilder = logBuilder
+                )
+                if (redgifsMedia != null) return@runCatching redgifsMedia
+            }
+
+            var igFailureReason: String? = null
             if (UrlUtils.isInstagramUrl(url) || noVideoFormatsDetected) {
                 logBuilder.appendLine("\n[Fallback] Native OkHttp Instagram photo & carousel extractor")
-                val igMedia = tryInstagramFallback(
+                val igResult = tryInstagramFallback(
                     url = url,
                     jobDir = jobDir,
                     taskId = taskId,
@@ -198,12 +215,17 @@ class YtDlpVideoExtractor(
                     onProgress = onProgress,
                     logBuilder = logBuilder
                 )
-                if (igMedia != null) return@runCatching igMedia
+                if (igResult.media != null) return@runCatching igResult.media
+                igFailureReason = igResult.failureReason
             }
 
             // All strategies failed — surface concise message + FULL copyable log
             jobDir.deleteRecursively()
-            val summary = buildFriendlyErrorSummary(platform, lastError?.message, validCookies != null)
+            val summary = if (noVideoFormatsDetected && !igFailureReason.isNullOrBlank()) {
+                igFailureReason
+            } else {
+                buildFriendlyErrorSummary(platform, lastError?.message, validCookies != null)
+            }
             throw ExtractorException(summary, logBuilder.toString().trim())
         }.onFailure { err ->
             jobDir.deleteRecursively()
@@ -451,89 +473,17 @@ class YtDlpVideoExtractor(
                 val redditVideo = postObj.optJSONObject("secure_media")?.optJSONObject("reddit_video")
                     ?: postObj.optJSONObject("media")?.optJSONObject("reddit_video")
                     ?: continue
-                val fallbackVideoUrl = redditVideo.optString("fallback_url")
-                    .let(RedditFallbackHelpers::unescapeHtmlAndJson)
-                    .trim()
-                if (fallbackVideoUrl.isBlank()) continue
-
-                val isGif = redditVideo.optBoolean("is_gif", false)
-                log("Found reddit_video: is_gif=$isGif url=$fallbackVideoUrl")
-                val rawVideoFile = File(jobDir, "${taskId}_raw_video.mp4")
-                val videoOk = okHttpDownloadToFile(
-                    urlStr = fallbackVideoUrl,
-                    outFile = rawVideoFile,
-                    cookiesText = cookiesText,
-                    userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
-                    minBytes = 1024L,
-                    log = ::log
-                ) { pct, eta, line ->
-                    onProgress((pct * 0.8f).coerceIn(0f, 0.8f), eta, line)
-                }
-                if (!videoOk) {
-                    log("Failed to download fallback_url video stream: $fallbackVideoUrl")
-                    continue
-                }
-
-                // Probe and download DASH/CMAF audio stream (skipping only if marked silent GIF)
-                var rawAudioFile: File? = null
-                if (!isGif) {
-                    val audioCandidates = RedditFallbackHelpers.buildRedditAudioCandidateUrls(fallbackVideoUrl)
-                    log("Probing ${audioCandidates.size} audio candidate(s)…")
-                    for (audioUrl in audioCandidates) {
-                        val candidateFile = File(jobDir, "${taskId}_raw_audio.mp4")
-                        val audioOk = okHttpDownloadToFile(
-                            urlStr = audioUrl,
-                            outFile = candidateFile,
-                            cookiesText = cookiesText,
-                            userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
-                            minBytes = 512L,
-                            log = ::log,
-                            onProgress = null
-                        )
-                        if (audioOk) {
-                            rawAudioFile = candidateFile
-                            log("Matched audio stream: $audioUrl (${candidateFile.length()} B)")
-                            break
-                        } else {
-                            candidateFile.delete()
-                        }
-                    }
-                    if (rawAudioFile == null) {
-                        log("No audio stream found across candidates — post may be silent")
-                    }
-                } else {
-                    log("Video marked is_gif=true — skipping audio probe")
-                }
-
-                val finalVideoFile = if (rawAudioFile != null) {
-                    onProgress(0.88f, 0L, "Muxing audio")
-                    val muxedFile = File(jobDir, "$taskId.mp4")
-                    val muxOk = muxVideoAndAudioWithFfmpeg(rawVideoFile, rawAudioFile, muxedFile, ::log)
-                    if (muxOk && muxedFile.exists() && muxedFile.length() > 1024L) {
-                        rawVideoFile.delete()
-                        rawAudioFile.delete()
-                        log("Mux succeeded: ${muxedFile.name} (${muxedFile.length()} B)")
-                        muxedFile
-                    } else {
-                        muxedFile.delete()
-                        rawAudioFile.delete()
-                        log("Mux failed — returning video-only stream (${rawVideoFile.length()} B)")
-                        rawVideoFile
-                    }
-                } else {
-                    rawVideoFile
-                }
-
-                onProgress(1f, 0L, "Done")
-                return ExtractedMedia(
-                    mediaType = MediaType.VIDEO,
-                    mediaFiles = listOf(finalVideoFile),
-                    thumbFile = null,
+                val media = downloadRedditVideoStream(
+                    redditVideo = redditVideo,
+                    sourceLabel = "reddit_video",
+                    jobDir = jobDir,
+                    taskId = taskId,
                     title = title,
-                    platform = "Reddit",
-                    durationMs = readDurationMs(finalVideoFile),
-                    fileSizeBytes = finalVideoFile.length()
+                    cookiesText = cookiesText,
+                    onProgress = onProgress,
+                    log = ::log
                 )
+                if (media != null) return media
             }
 
             // 7. Multi-photo Reddit gallery (is_gallery / gallery_data + media_metadata)
@@ -596,7 +546,50 @@ class YtDlpVideoExtractor(
                 }
             }
 
-            // 8. Direct single image post (url_overridden_by_dest or url)
+            // 8. Redgifs link extraction (url_overridden_by_dest, url, secure_media.oembed.url)
+            for (postObj in listOfNotNull(primaryPost, crosspost)) {
+                val redgifsCandidate = RedditFallbackHelpers.findRedgifsUrl(
+                    postObj.optString("url_overridden_by_dest"),
+                    postObj.optString("url"),
+                    postObj.optJSONObject("secure_media")?.optJSONObject("oembed")?.optString("url"),
+                    postObj.optJSONObject("media")?.optJSONObject("oembed")?.optString("url")
+                )
+                if (redgifsCandidate != null) {
+                    log("Found Redgifs URL in post: $redgifsCandidate")
+                    val redgifsMedia = tryDownloadRedgifs(
+                        redgifsUrl = redgifsCandidate,
+                        jobDir = jobDir,
+                        taskId = taskId,
+                        title = title,
+                        platform = "Reddit",
+                        allowYtDlpFallback = true,
+                        onProgress = onProgress,
+                        log = ::log,
+                        logBuilder = logBuilder
+                    )
+                    if (redgifsMedia != null) return redgifsMedia
+                }
+            }
+
+            // 9. Reddit preview video fallback (preview.reddit_video_preview.fallback_url)
+            for (postObj in listOfNotNull(primaryPost, crosspost)) {
+                val previewVideo = postObj.optJSONObject("preview")
+                    ?.optJSONObject("reddit_video_preview")
+                    ?: continue
+                val media = downloadRedditVideoStream(
+                    redditVideo = previewVideo,
+                    sourceLabel = "preview.reddit_video_preview",
+                    jobDir = jobDir,
+                    taskId = taskId,
+                    title = title,
+                    cookiesText = cookiesText,
+                    onProgress = onProgress,
+                    log = ::log
+                )
+                if (media != null) return media
+            }
+
+            // 10. Direct single image post (url_overridden_by_dest or url)
             for (postObj in listOfNotNull(primaryPost, crosspost)) {
                 val dest = postObj.optString("url_overridden_by_dest")
                     .ifBlank { postObj.optString("url") }
@@ -636,6 +629,250 @@ class YtDlpVideoExtractor(
         }.onFailure {
             log("Unhandled error: ${it.javaClass.simpleName}: ${it.message}")
         }.getOrNull()
+    }
+
+    private suspend fun downloadRedditVideoStream(
+        redditVideo: JSONObject,
+        sourceLabel: String,
+        jobDir: File,
+        taskId: String,
+        title: String,
+        cookiesText: String?,
+        onProgress: (Float, Long, String) -> Unit,
+        log: (String) -> Unit
+    ): ExtractedMedia? {
+        val fallbackVideoUrl = redditVideo.optString("fallback_url")
+            .let(RedditFallbackHelpers::unescapeHtmlAndJson)
+            .trim()
+        if (fallbackVideoUrl.isBlank()) return null
+
+        val isGif = redditVideo.optBoolean("is_gif", false)
+        log("Found $sourceLabel: is_gif=$isGif url=$fallbackVideoUrl")
+        val rawVideoFile = File(jobDir, "${taskId}_raw_video.mp4")
+        val videoOk = okHttpDownloadToFile(
+            urlStr = fallbackVideoUrl,
+            outFile = rawVideoFile,
+            cookiesText = cookiesText,
+            userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+            minBytes = 1024L,
+            log = log
+        ) { pct, eta, line ->
+            onProgress((pct * 0.8f).coerceIn(0f, 0.8f), eta, line)
+        }
+        if (!videoOk) {
+            log("Failed to download $sourceLabel fallback_url video stream: $fallbackVideoUrl")
+            return null
+        }
+
+        // Probe and download DASH/CMAF audio stream (skipping only if marked silent GIF)
+        var rawAudioFile: File? = null
+        if (!isGif) {
+            val audioCandidates = RedditFallbackHelpers.buildRedditAudioCandidateUrls(fallbackVideoUrl)
+            log("Probing ${audioCandidates.size} audio candidate(s)…")
+            for (audioUrl in audioCandidates) {
+                val candidateFile = File(jobDir, "${taskId}_raw_audio.mp4")
+                val audioOk = okHttpDownloadToFile(
+                    urlStr = audioUrl,
+                    outFile = candidateFile,
+                    cookiesText = cookiesText,
+                    userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                    minBytes = 512L,
+                    log = log,
+                    onProgress = null
+                )
+                if (audioOk) {
+                    rawAudioFile = candidateFile
+                    log("Matched audio stream: $audioUrl (${candidateFile.length()} B)")
+                    break
+                } else {
+                    candidateFile.delete()
+                }
+            }
+            if (rawAudioFile == null) {
+                log("No audio stream found across candidates — post may be silent")
+            }
+        } else {
+            log("Video marked is_gif=true — skipping audio probe")
+        }
+
+        val finalVideoFile = if (rawAudioFile != null) {
+            onProgress(0.88f, 0L, "Muxing audio")
+            val muxedFile = File(jobDir, "$taskId.mp4")
+            val muxOk = muxVideoAndAudioWithFfmpeg(rawVideoFile, rawAudioFile, muxedFile, log)
+            if (muxOk && muxedFile.exists() && muxedFile.length() > 1024L) {
+                rawVideoFile.delete()
+                rawAudioFile.delete()
+                log("Mux succeeded: ${muxedFile.name} (${muxedFile.length()} B)")
+                muxedFile
+            } else {
+                muxedFile.delete()
+                rawAudioFile.delete()
+                log("Mux failed — returning video-only stream (${rawVideoFile.length()} B)")
+                rawVideoFile
+            }
+        } else {
+            rawVideoFile
+        }
+
+        onProgress(1f, 0L, "Done")
+        return ExtractedMedia(
+            mediaType = MediaType.VIDEO,
+            mediaFiles = listOf(finalVideoFile),
+            thumbFile = null,
+            title = title,
+            platform = "Reddit",
+            durationMs = readDurationMs(finalVideoFile),
+            fileSizeBytes = finalVideoFile.length()
+        )
+    }
+
+    private suspend fun tryDownloadRedgifs(
+        redgifsUrl: String,
+        jobDir: File,
+        taskId: String,
+        title: String,
+        platform: String,
+        allowYtDlpFallback: Boolean,
+        onProgress: (Float, Long, String) -> Unit,
+        log: (String) -> Unit,
+        logBuilder: StringBuilder
+    ): ExtractedMedia? {
+        val cleanUrl = RedditFallbackHelpers.unescapeHtmlAndJson(redgifsUrl).trim()
+        val gifId = RedditFallbackHelpers.extractRedgifsId(cleanUrl)
+        log("Attempting Redgifs extraction: url=$cleanUrl, id=${gifId ?: "unresolved"}")
+
+        // 1. Direct Redgifs v2 API (temporary auth token -> metadata -> hd/sd MP4)
+        if (gifId != null) {
+            var token: String? = null
+            val authUrl = "https://api.redgifs.com/v2/auth/temporary"
+            runCatching {
+                val authReq = Request.Builder()
+                    .url(authUrl)
+                    .header("User-Agent", browserUserAgent)
+                    .header("Accept", "application/json")
+                    .build()
+                httpClient.newCall(authReq).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    log("Redgifs auth GET $authUrl -> HTTP ${resp.code} (${body.length} chars)")
+                    if (resp.isSuccessful && body.trimStart().startsWith("{")) {
+                        token = JSONObject(body).optString("token").takeIf { it.isNotBlank() }
+                        if (token == null) {
+                            log("Redgifs auth response missing token field")
+                        }
+                    } else {
+                        log("Redgifs auth failed: HTTP ${resp.code}")
+                    }
+                }
+            }.onFailure {
+                log("Redgifs auth exception: ${it.javaClass.simpleName}: ${it.message}")
+            }
+
+            val bearerToken = token
+            if (!bearerToken.isNullOrBlank()) {
+                var videoUrl: String? = null
+                var qualityLabel = ""
+                var metaTitle: String? = null
+                val metaUrl = "https://api.redgifs.com/v2/gifs/$gifId"
+                runCatching {
+                    val metaReq = Request.Builder()
+                        .url(metaUrl)
+                        .header("User-Agent", browserUserAgent)
+                        .header("Accept", "application/json")
+                        .header("Authorization", "Bearer $bearerToken")
+                        .build()
+                    httpClient.newCall(metaReq).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty()
+                        log("Redgifs metadata GET $metaUrl -> HTTP ${resp.code} (${body.length} chars)")
+                        if (resp.isSuccessful && body.trimStart().startsWith("{")) {
+                            val gifObj = JSONObject(body).optJSONObject("gif")
+                            val urlsObj = gifObj?.optJSONObject("urls")
+                            val hd = urlsObj?.optString("hd")?.takeIf { it.startsWith("http") }
+                            val sd = urlsObj?.optString("sd")?.takeIf { it.startsWith("http") }
+                            if (hd != null) {
+                                videoUrl = hd
+                                qualityLabel = "hd"
+                            } else if (sd != null) {
+                                videoUrl = sd
+                                qualityLabel = "sd"
+                            } else {
+                                log("Redgifs metadata missing gif.urls.hd and gif.urls.sd")
+                            }
+                            metaTitle = gifObj?.optString("title")?.takeIf { it.isNotBlank() }
+                        } else {
+                            log("Redgifs metadata failed: HTTP ${resp.code}")
+                        }
+                    }
+                }.onFailure {
+                    log("Redgifs metadata exception: ${it.javaClass.simpleName}: ${it.message}")
+                }
+
+                val targetVideoUrl = videoUrl
+                if (!targetVideoUrl.isNullOrBlank()) {
+                    val outFile = File(jobDir, "${taskId}_redgifs.mp4")
+                    log("Redgifs downloading $qualityLabel stream: $targetVideoUrl")
+                    val ok = okHttpDownloadToFile(
+                        urlStr = targetVideoUrl,
+                        outFile = outFile,
+                        cookiesText = null,
+                        userAgent = browserUserAgent,
+                        minBytes = 1024L,
+                        log = log
+                    ) { pct, eta, line ->
+                        onProgress(pct, eta, line)
+                    }
+                    if (ok && outFile.exists() && outFile.length() > 1024L) {
+                        onProgress(1f, 0L, "Done")
+                        log("Redgifs v2 download succeeded ($qualityLabel): ${outFile.name} (${outFile.length()} B)")
+                        val resolvedTitle = title.takeIf { it.isNotBlank() && it != "Reddit post" }
+                            ?: metaTitle
+                            ?: "Redgifs video"
+                        return ExtractedMedia(
+                            mediaType = MediaType.VIDEO,
+                            mediaFiles = listOf(outFile),
+                            thumbFile = null,
+                            title = resolvedTitle.take(120),
+                            platform = platform,
+                            durationMs = readDurationMs(outFile),
+                            fileSizeBytes = outFile.length()
+                        )
+                    } else {
+                        log("Redgifs v2 download failed for $qualityLabel URL")
+                    }
+                }
+            }
+        }
+
+        // 2. Fall back to executeYtDlpAttempt on the extracted Redgifs URL when v2 API fails
+        if (allowYtDlpFallback) {
+            log("Redgifs v2 API failed — falling back to yt-dlp for $cleanUrl")
+            runCatching {
+                ensureInitialized()
+                val ytSubDir = File(jobDir, "redgifs_ytdlp").apply {
+                    deleteRecursively()
+                    mkdirs()
+                }
+                val result = executeYtDlpAttempt(
+                    url = cleanUrl,
+                    taskId = taskId,
+                    jobDir = ytSubDir,
+                    platform = platform,
+                    cookiesFile = null,
+                    extraArgs = listOf("--user-agent" to browserUserAgent),
+                    onProgress = onProgress,
+                    logBuilder = logBuilder
+                )
+                if (result != null) {
+                    log("Redgifs yt-dlp fallback succeeded: ${result.mediaFiles.firstOrNull()?.name}")
+                    val resolvedTitle = title.takeIf { it.isNotBlank() && it != "Reddit post" } ?: result.title
+                    return result.copy(title = resolvedTitle.take(120), platform = platform)
+                }
+                log("Redgifs yt-dlp fallback returned no media files")
+            }.onFailure {
+                log("Redgifs yt-dlp fallback error: ${it.javaClass.simpleName}: ${it.message}")
+            }
+        }
+
+        return null
     }
 
     private data class ShareResolveResult(
@@ -941,6 +1178,10 @@ class YtDlpVideoExtractor(
     }
 
     private data class IgSlide(val url: String, val isVideo: Boolean)
+    private data class IgFallbackResult(
+        val media: ExtractedMedia?,
+        val failureReason: String? = null
+    )
 
     private fun tryInstagramFallback(
         url: String,
@@ -949,9 +1190,75 @@ class YtDlpVideoExtractor(
         cookieText: String?,
         onProgress: (Float, Long, String) -> Unit,
         logBuilder: StringBuilder
-    ): ExtractedMedia? {
+    ): IgFallbackResult {
+        val statusCodes = LinkedHashSet<Int>()
+        val slideStatusCodes = LinkedHashSet<Int>()
+        var sawLoginRedirect = false
+        var lastErrorMsg: String? = null
+
+        fun formatRedirectInfo(resp: okhttp3.Response): String {
+            val hops = mutableListOf<String>()
+            var cur = resp.priorResponse
+            while (cur != null) {
+                val loc = cur.header("Location")
+                hops.add("HTTP ${cur.code} ${cur.request.url}${if (!loc.isNullOrBlank()) " -> $loc" else ""}")
+                cur = cur.priorResponse
+            }
+            return if (hops.isEmpty()) "" else " [redirects: ${hops.reversed().joinToString(" | ")}]"
+        }
+
+        fun wasRedirectedToLogin(resp: okhttp3.Response): Boolean {
+            if (resp.request.url.toString().contains("/accounts/login", ignoreCase = true)) return true
+            var cur = resp.priorResponse
+            while (cur != null) {
+                val loc = cur.header("Location").orEmpty()
+                if (loc.contains("/accounts/login", ignoreCase = true) ||
+                    cur.request.url.toString().contains("/accounts/login", ignoreCase = true)
+                ) return true
+                cur = cur.priorResponse
+            }
+            return false
+        }
+
+        fun buildFailureReason(hasSession: Boolean, totalSlidesFound: Int): String {
+            if (totalSlidesFound > 0) {
+                val codeSuffix = if (slideStatusCodes.isNotEmpty()) {
+                    "HTTP ${slideStatusCodes.joinToString("/")}"
+                } else {
+                    lastErrorMsg ?: "no bytes received"
+                }
+                return "Instagram found $totalSlidesFound slide(s) but download failed ($codeSuffix)"
+            }
+            if (sawLoginRedirect) {
+                return if (hasSession) {
+                    "Instagram redirected to /accounts/login (session expired or challenge required)"
+                } else {
+                    "Instagram redirected to /accounts/login (add cookies in Settings)"
+                }
+            }
+            if (429 in statusCodes) {
+                return "Instagram returned HTTP 429 (rate-limited)"
+            }
+            if (401 in statusCodes) {
+                return "Instagram returned HTTP 401 (unauthorized — refresh cookies in Settings)"
+            }
+            if (403 in statusCodes) {
+                return "Instagram returned HTTP 403 (forbidden / blocked)"
+            }
+            val errorCodes = statusCodes.filter { it >= 400 }
+            if (errorCodes.isNotEmpty()) {
+                return "Instagram returned HTTP ${errorCodes.joinToString("/")} (0 slides found)"
+            }
+            if (!lastErrorMsg.isNullOrBlank()) {
+                return "Instagram fallback failed: $lastErrorMsg"
+            }
+            val seenSuffix = if (statusCodes.isNotEmpty()) " (HTTP ${statusCodes.joinToString("/")})" else ""
+            return "Instagram fallback found 0 slides$seenSuffix"
+        }
+
         return runCatching {
             val shortcode = extractInstagramShortcode(url)
+            val isReelUrl = Regex("""instagram\.com/reels?/""", RegexOption.IGNORE_CASE).containsMatchIn(url)
             val cleanUrl = if (shortcode != null) {
                 "https://www.instagram.com/p/$shortcode/"
             } else {
@@ -969,7 +1276,7 @@ class YtDlpVideoExtractor(
             val hasDsUserId = !extractCookieValue(effectiveCookieText, "ds_user_id").isNullOrBlank()
 
             logBuilder.appendLine(
-                "IG extractor: shortcode=${shortcode ?: "none"}, sessionid=$hasSession, csrftoken=${!csrfToken.isNullOrBlank()}, ds_user_id=$hasDsUserId"
+                "IG extractor: shortcode=${shortcode ?: "none"}, isReel=$isReelUrl, sessionid=$hasSession, csrftoken=${!csrfToken.isNullOrBlank()}, ds_user_id=$hasDsUserId"
             )
 
             val slides = mutableListOf<IgSlide>()
@@ -997,14 +1304,17 @@ class YtDlpVideoExtractor(
                     }.build()
                     httpClient.newCall(req).execute().use { resp ->
                         val finalUrl = resp.request.url.toString()
-                        val redirectedToLogin = finalUrl.contains("/accounts/login", ignoreCase = true)
+                        val redirectInfo = formatRedirectInfo(resp)
+                        val redirectedToLogin = wasRedirectedToLogin(resp)
+                        statusCodes.add(resp.code)
+                        if (redirectedToLogin) sawLoginRedirect = true
                         val body = resp.body?.string()
                         if (redirectedToLogin) {
-                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl (redirected to /accounts/login)")
+                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo (redirected to /accounts/login)")
                             return@use false
                         }
                         if (!resp.isSuccessful || body.isNullOrBlank() || !body.trimStart().startsWith("{")) {
-                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl, len=${body?.length ?: 0}")
+                            logBuilder.appendLine("IG $label skipped: HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, len=${body?.length ?: 0}")
                             return@use false
                         }
                         val root = JSONObject(body)
@@ -1012,7 +1322,7 @@ class YtDlpVideoExtractor(
                             ?: root.optJSONObject("graphql")?.optJSONObject("shortcode_media")
                             ?: root.optJSONArray("items")?.optJSONObject(0)
                             ?: run {
-                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl)")
+                                logBuilder.appendLine("IG $label had no media node (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo)")
                                 return@use false
                             }
                         val parsed = parseInstagramMediaObject(media)
@@ -1020,19 +1330,23 @@ class YtDlpVideoExtractor(
                             slides.clear()
                             slides.addAll(parsed.first)
                             if (parsed.second.isNotBlank()) postTitle = parsed.second
-                            logBuilder.appendLine("IG $label parsed ${slides.size} slide(s) in exact order (HTTP ${resp.code}, finalUrl=$finalUrl)")
+                            logBuilder.appendLine("IG $label parsed ${slides.size} slide(s) in exact order (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo)")
                             return@use true
                         }
-                        logBuilder.appendLine("IG $label returned 0 slides (HTTP ${resp.code}, finalUrl=$finalUrl)")
+                        logBuilder.appendLine("IG $label returned 0 slides (HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo)")
                         false
                     }
                 }.onFailure {
-                    logBuilder.appendLine("IG $label error: ${it.message}")
+                    lastErrorMsg = it.message ?: it.javaClass.simpleName
+                    logBuilder.appendLine("IG $label error: ${it.javaClass.simpleName}: ${it.message}")
                 }.getOrDefault(false)
             }
 
             // 1. JSON API endpoints (authenticated first if cookies exist)
             val jsonEndpoints = buildList {
+                if (shortcode != null && isReelUrl) {
+                    add("https://www.instagram.com/reel/$shortcode/?__a=1&__d=dis" to "reel?__a=1")
+                }
                 add("${cleanUrl}?__a=1&__d=dis" to "?__a=1")
                 if (shortcode != null) {
                     shortcodeToMediaId(shortcode)?.let { mediaId ->
@@ -1053,6 +1367,10 @@ class YtDlpVideoExtractor(
             if (slides.isEmpty()) {
                 val pages = buildList {
                     if (shortcode != null) {
+                        if (isReelUrl) {
+                            add("https://www.instagram.com/reel/$shortcode/embed/captioned/")
+                            add("https://www.instagram.com/reel/$shortcode/")
+                        }
                         add("https://www.instagram.com/p/$shortcode/embed/captioned/")
                         add("https://www.instagram.com/p/$shortcode/")
                     } else {
@@ -1075,21 +1393,25 @@ class YtDlpVideoExtractor(
                         val html = runCatching {
                             httpClient.newCall(req).execute().use { resp ->
                                 val finalUrl = resp.request.url.toString()
-                                val redirectedToLogin = finalUrl.contains("/accounts/login", ignoreCase = true)
+                                val redirectInfo = formatRedirectInfo(resp)
+                                val redirectedToLogin = wasRedirectedToLogin(resp)
+                                statusCodes.add(resp.code)
                                 if (redirectedToLogin) {
-                                    logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl (redirected to /accounts/login)")
+                                    sawLoginRedirect = true
+                                    logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo (redirected to /accounts/login)")
                                     return@use null
                                 }
                                 if (!resp.isSuccessful) {
-                                    logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl")
+                                    logBuilder.appendLine("IG HTML skipped ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo")
                                     return@use null
                                 }
                                 val body = resp.body?.string()
-                                logBuilder.appendLine("IG HTML fetched ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl, len=${body?.length ?: 0}")
+                                logBuilder.appendLine("IG HTML fetched ($mode, $page): HTTP ${resp.code}, finalUrl=$finalUrl$redirectInfo, len=${body?.length ?: 0}")
                                 body
                             }
                         }.onFailure {
-                            logBuilder.appendLine("IG HTML error ($mode, $page): ${it.message}")
+                            lastErrorMsg = it.message ?: it.javaClass.simpleName
+                            logBuilder.appendLine("IG HTML error ($mode, $page): ${it.javaClass.simpleName}: ${it.message}")
                         }.getOrNull() ?: continue
 
                         val seenPaths = mutableSetOf<String>()
@@ -1137,23 +1459,38 @@ class YtDlpVideoExtractor(
                                 addSlideUnique(m.groupValues[1], isVideo = false)
                             }
                             if (slides.isEmpty()) {
+                                Regex(""""image_versions2"\s*:\s*\{\s*"candidates"\s*:\s*\[\s*\{([^}]+)\}""")
+                                    .findAll(html).forEach { m ->
+                                        Regex(""""url"\s*:\s*"(https?:[^"]+)"""").find(m.groupValues[1])
+                                            ?.groupValues?.getOrNull(1)
+                                            ?.let { addSlideUnique(it, isVideo = false) }
+                                    }
+                            }
+                            if (slides.isEmpty()) {
                                 Regex(""""candidates"\s*:\s*\[\s*\{\s*"width"\s*:\s*\d+\s*,\s*"height"\s*:\s*\d+\s*,\s*"url"\s*:\s*"(https?:[^"]+)"""")
                                     .findAll(html).forEach { m -> addSlideUnique(m.groupValues[1], isVideo = false) }
                             }
                             if (slides.isEmpty()) {
-                                Regex("""class="EmbeddedMediaImage"[^>]+srcset="([^"]+)"""").findAll(html).forEach { m ->
-                                    val best = m.groupValues[1]
-                                        .replace("&amp;", "&")
-                                        .split(",")
-                                        .mapNotNull { part ->
-                                            val tokens = part.trim().split(Regex("\\s+"))
-                                            val u = tokens.firstOrNull() ?: return@mapNotNull null
-                                            val w = tokens.getOrNull(1)?.removeSuffix("w")?.toIntOrNull() ?: 0
-                                            u to w
-                                        }
-                                        .maxByOrNull { it.second }
-                                        ?.first
-                                    if (best != null) addSlideUnique(best, isVideo = false)
+                                val srcsetPatterns = listOf(
+                                    Regex("""class=["'][^"']*EmbeddedMediaImage[^"']*["'][^>]+srcset=["']([^"']+)["']""", RegexOption.IGNORE_CASE),
+                                    Regex("""srcset=["']([^"']+)["'][^>]+class=["'][^"']*EmbeddedMediaImage[^"']*["']""", RegexOption.IGNORE_CASE)
+                                )
+                                for (pattern in srcsetPatterns) {
+                                    pattern.findAll(html).forEach { m ->
+                                        val best = m.groupValues[1]
+                                            .replace("&amp;", "&")
+                                            .split(",")
+                                            .mapNotNull { part ->
+                                                val tokens = part.trim().split(Regex("\\s+"))
+                                                val u = tokens.firstOrNull() ?: return@mapNotNull null
+                                                val w = tokens.getOrNull(1)?.removeSuffix("w")?.toIntOrNull() ?: 0
+                                                u to w
+                                            }
+                                            .maxByOrNull { it.second }
+                                            ?.first
+                                        if (best != null) addSlideUnique(best, isVideo = false)
+                                    }
+                                    if (slides.isNotEmpty()) break
                                 }
                             }
                             if (slides.isEmpty()) {
@@ -1172,8 +1509,9 @@ class YtDlpVideoExtractor(
             }
 
             if (slides.isEmpty()) {
-                logBuilder.appendLine("Instagram native extractor found 0 slides.")
-                return null
+                val reason = buildFailureReason(hasSession = hasSession, totalSlidesFound = 0)
+                logBuilder.appendLine("Instagram native extractor found 0 slides ($reason).")
+                return IgFallbackResult(null, reason)
             }
 
             val slideList = slides.take(30)
@@ -1189,8 +1527,11 @@ class YtDlpVideoExtractor(
                 val ext = UrlUtils.inferExtensionFromUrl(slide.url, defaultExt)
                 val suffix = if (idx == 0) "" else "_$idx"
                 val outFile = File(jobDir, "${taskId}${suffix}.$ext")
-                val ok = okHttpDownloadInstagramSlide(slide.url, outFile, cookieHeader, logBuilder)
-                    || (cookieHeader != null && okHttpDownloadInstagramSlide(slide.url, outFile, null, logBuilder))
+                val ok = okHttpDownloadInstagramSlide(slide.url, outFile, cookieHeader, logBuilder) { code ->
+                    slideStatusCodes.add(code)
+                } || (cookieHeader != null && okHttpDownloadInstagramSlide(slide.url, outFile, null, logBuilder) { code ->
+                    slideStatusCodes.add(code)
+                })
                 if (ok) {
                     downloadedFiles.add(outFile)
                 } else {
@@ -1199,8 +1540,9 @@ class YtDlpVideoExtractor(
             }
 
             if (downloadedFiles.isEmpty()) {
-                logBuilder.appendLine("Instagram native extractor failed to download any slide bytes.")
-                return null
+                val reason = buildFailureReason(hasSession = hasSession, totalSlidesFound = slideList.size)
+                logBuilder.appendLine("Instagram native extractor failed to download any slide bytes ($reason).")
+                return IgFallbackResult(null, reason)
             }
 
             val isSingleVideo = downloadedFiles.size == 1 &&
@@ -1208,18 +1550,22 @@ class YtDlpVideoExtractor(
             val durationMs = if (isSingleVideo) readDurationMs(downloadedFiles.first()) else 0L
             logBuilder.appendLine("Instagram native extractor saved ${downloadedFiles.size}/${slideList.size} slide(s)")
 
-            ExtractedMedia(
-                mediaType = if (isSingleVideo) MediaType.VIDEO else MediaType.PHOTO,
-                mediaFiles = downloadedFiles,
-                thumbFile = if (isSingleVideo) null else downloadedFiles.first(),
-                title = postTitle,
-                platform = "Instagram",
-                durationMs = durationMs,
-                fileSizeBytes = downloadedFiles.sumOf { it.length() }
+            IgFallbackResult(
+                media = ExtractedMedia(
+                    mediaType = if (isSingleVideo) MediaType.VIDEO else MediaType.PHOTO,
+                    mediaFiles = downloadedFiles,
+                    thumbFile = if (isSingleVideo) null else downloadedFiles.first(),
+                    title = postTitle,
+                    platform = "Instagram",
+                    durationMs = durationMs,
+                    fileSizeBytes = downloadedFiles.sumOf { it.length() }
+                )
             )
-        }.onFailure {
-            logBuilder.appendLine("Instagram fallback error: ${it.message}")
-        }.getOrNull()
+        }.getOrElse {
+            val msg = it.message ?: it.javaClass.simpleName
+            logBuilder.appendLine("Instagram fallback error: ${it.javaClass.simpleName}: $msg")
+            IgFallbackResult(null, "Instagram fallback error: $msg")
+        }
     }
 
     private fun parseInstagramMediaObject(media: JSONObject): Pair<List<IgSlide>, String> {
@@ -1286,7 +1632,8 @@ class YtDlpVideoExtractor(
         urlStr: String,
         outFile: File,
         cookieHeader: String?,
-        logBuilder: StringBuilder
+        logBuilder: StringBuilder,
+        onHttpStatus: ((Int) -> Unit)? = null
     ): Boolean {
         return runCatching {
             val req = Request.Builder()
@@ -1295,14 +1642,16 @@ class YtDlpVideoExtractor(
                 .header("Referer", "https://www.instagram.com/")
                 .apply { if (!cookieHeader.isNullOrBlank()) header("Cookie", cookieHeader) }
                 .build()
+            val mode = if (cookieHeader.isNullOrBlank()) "no-cookie" else "auth"
             httpClient.newCall(req).execute().use { resp ->
                 if (!resp.isSuccessful) {
-                    val mode = if (cookieHeader.isNullOrBlank()) "no-cookie" else "auth"
+                    onHttpStatus?.invoke(resp.code)
                     logBuilder.appendLine("IG slide GET failed ($mode): HTTP ${resp.code}, url=${resp.request.url}")
                     return@use false
                 }
                 val body = resp.body ?: run {
-                    logBuilder.appendLine("IG slide GET empty body: HTTP ${resp.code}, url=${resp.request.url}")
+                    onHttpStatus?.invoke(resp.code)
+                    logBuilder.appendLine("IG slide GET empty body ($mode): HTTP ${resp.code}, url=${resp.request.url}")
                     return@use false
                 }
                 outFile.parentFile?.mkdirs()
@@ -1312,10 +1661,12 @@ class YtDlpVideoExtractor(
                     }
                 }
                 if (outFile.length() < 512L) {
-                    logBuilder.appendLine("IG slide GET body too small (${outFile.length()} B): HTTP ${resp.code}")
+                    onHttpStatus?.invoke(resp.code)
+                    logBuilder.appendLine("IG slide GET body too small ($mode, ${outFile.length()} B): HTTP ${resp.code}, url=${resp.request.url}")
                     outFile.delete()
                     false
                 } else {
+                    logBuilder.appendLine("IG slide GET ok ($mode): HTTP ${resp.code} (${outFile.length()} B), url=${resp.request.url}")
                     true
                 }
             }

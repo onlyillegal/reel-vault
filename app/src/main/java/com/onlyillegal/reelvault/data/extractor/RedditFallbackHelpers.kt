@@ -31,6 +31,10 @@ object RedditFallbackHelpers {
         """/(?:r/[^/?#]+/)?s/[a-z0-9_-]+""",
         RegexOption.IGNORE_CASE
     )
+    private val REDGIFS_PATH_ID_REGEX = Regex(
+        """/(?:watch|ifr|gifs/detail)/([A-Za-z0-9_-]+)""",
+        RegexOption.IGNORE_CASE
+    )
 
     /**
      * Returns true for Reddit share/short links that must be redirected before
@@ -233,4 +237,57 @@ object RedditFallbackHelpers {
             .replace("&#x2F;", "/")
             .replace("&#x2f;", "/")
             .replace("&#39;", "'")
+
+    /**
+     * Returns true if [url] points to a `redgifs.com` host (including subdomains).
+     */
+    fun isRedgifsUrl(url: String?): Boolean {
+        if (url.isNullOrBlank()) return false
+        val cleaned = unescapeHtmlAndJson(url).trim()
+        val host = runCatching { URI(cleaned).host?.lowercase().orEmpty() }.getOrDefault("")
+        return host.contains("redgifs.com")
+    }
+
+    /**
+     * Returns the first unescaped non-blank candidate URL matching `redgifs.com`.
+     */
+    fun findRedgifsUrl(vararg candidates: String?): String? {
+        for (raw in candidates) {
+            if (raw.isNullOrBlank()) continue
+            val cleaned = unescapeHtmlAndJson(raw).trim()
+            if (isRedgifsUrl(cleaned)) return cleaned
+        }
+        return null
+    }
+
+    /**
+     * Extracts the lowercase Redgifs gif ID from `/watch/<id>`, `/ifr/<id>`,
+     * `/gifs/detail/<id>`, or direct media filenames (e.g. `FooBar-mobile.mp4`).
+     */
+    fun extractRedgifsId(url: String?): String? {
+        if (url.isNullOrBlank()) return null
+        val cleaned = unescapeHtmlAndJson(url).trim()
+        val uri = runCatching { URI(cleaned) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase().orEmpty()
+        if (!host.contains("redgifs.com")) return null
+        val path = uri.path.orEmpty()
+        REDGIFS_PATH_ID_REGEX.find(path)?.groupValues?.getOrNull(1)?.let { id ->
+            return id.lowercase()
+        }
+        val lastSeg = path.trimEnd('/').substringAfterLast('/').substringBefore('.')
+        if (lastSeg.isNotBlank() && lastSeg.all { it.isLetterOrDigit() || it == '_' || it == '-' }) {
+            val normalized = lastSeg
+                .removeSuffix("-mobile")
+                .removeSuffix("-size_restricted")
+                .removeSuffix("-poster")
+            if (normalized.isNotBlank() &&
+                !normalized.equals("watch", ignoreCase = true) &&
+                !normalized.equals("ifr", ignoreCase = true) &&
+                !normalized.equals("detail", ignoreCase = true)
+            ) {
+                return normalized.lowercase()
+            }
+        }
+        return null
+    }
 }
