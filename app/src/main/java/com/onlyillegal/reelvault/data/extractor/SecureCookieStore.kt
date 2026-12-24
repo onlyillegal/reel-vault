@@ -23,11 +23,44 @@ class SecureCookieStore(private val context: Context) {
     fun saveCookies(rawNetscapeCookies: String) {
         val clean = rawNetscapeCookies.trim()
         if (clean.isEmpty()) return
-        val encrypted = encrypt(clean)
+
+        val existing = getCookies()
+        val newRows = parseNetscapeRows(clean)
+        val toSave = if (newRows.isEmpty()) {
+            if (!existing.isNullOrBlank()) return
+            clean
+        } else {
+            val merged = LinkedHashMap<Triple<String, String, String>, String>()
+            if (!existing.isNullOrBlank()) {
+                merged.putAll(parseNetscapeRows(existing))
+            }
+            merged.putAll(newRows)
+            "# Netscape HTTP Cookie File\n" + merged.values.joinToString("\n") + "\n"
+        }
+
+        val encrypted = encrypt(toSave)
         prefs.edit()
             .putString(KEY_COOKIES_ENC, encrypted)
             .putLong(KEY_UPDATED_AT, System.currentTimeMillis())
             .apply()
+    }
+
+    private fun parseNetscapeRows(raw: String): LinkedHashMap<Triple<String, String, String>, String> {
+        val rows = LinkedHashMap<Triple<String, String, String>, String>()
+        raw.lineSequence().forEach { rawLine ->
+            val trimmed = rawLine.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
+            val parts = trimmed.split('\t')
+            if (parts.size >= 7) {
+                val key = Triple(
+                    parts[0].trim().lowercase().trimStart('.'),
+                    parts[2].trim(),
+                    parts[5].trim()
+                )
+                rows[key] = trimmed
+            }
+        }
+        return rows
     }
 
     fun getCookies(): String? {
