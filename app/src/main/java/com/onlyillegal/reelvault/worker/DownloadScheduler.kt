@@ -42,7 +42,11 @@ class DownloadScheduler(
 
         val taskId = UUID.randomUUID().toString()
         val platform = UrlUtils.inferPlatform(url)
-        val displayTitle = if (category == VaultCategory.NSFW) "Private clip" else "$platform clip"
+        val displayTitle = when (category) {
+            VaultCategory.NSFW -> "Private clip"
+            VaultCategory.MUSIC -> "$platform track"
+            VaultCategory.SFW -> "$platform clip"
+        }
 
         appScope.launch(Dispatchers.IO) {
             val duplicate = reelDao.findBySourceUrl(url.trim())

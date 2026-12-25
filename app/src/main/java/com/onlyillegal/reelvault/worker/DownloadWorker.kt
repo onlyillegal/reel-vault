@@ -88,12 +88,14 @@ class DownloadWorker(
                 referer = referer,
                 userAgent = userAgent,
                 cookieHeaderOverride = cookieHeaderOverride,
+                audioOnly = category == VaultCategory.MUSIC,
                 onProgress = { progress, eta, statusLine ->
                     val now = System.currentTimeMillis()
                     val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
                         statusLine.contains("Merging", ignoreCase = true) ||
                         statusLine.contains("ffmpeg", ignoreCase = true) ||
-                        statusLine.contains("Muxing", ignoreCase = true)
+                        statusLine.contains("Muxing", ignoreCase = true) ||
+                        statusLine.contains("ExtractAudio", ignoreCase = true)
                     val isExtracting = progress <= 0f && !isMuxing
                     val pct = (progress * 100).toInt().coerceIn(0, 100)
 
@@ -115,7 +117,7 @@ class DownloadWorker(
                     if (now - lastNotifUpdate > 550L || isMuxing || pct == 100) {
                         lastNotifUpdate = now
                         val text = when {
-                            isMuxing -> if (isPrivate) "Processing..." else "Muxing video & audio..."
+                            isMuxing -> if (isPrivate) "Processing..." else "Processing audio/video..."
                             isExtracting -> "Preparing..."
                             eta > 0L -> "$pct% • ${eta}s left"
                             else -> "$pct%"
@@ -141,7 +143,42 @@ class DownloadWorker(
                 val savedPaths = mutableListOf<String>()
                 var totalBytes = 0L
 
-                if (extracted.mediaType == MediaType.VIDEO) {
+                if (extracted.mediaType == MediaType.AUDIO || category == VaultCategory.MUSIC) {
+                    val srcAudio = extracted.mediaFiles.first()
+                    val ext = srcAudio.extension.lowercase().ifBlank { "m4a" }
+                    val targetAudio = storage.audioFileFor(category, taskId, ext)
+                    moveFile(srcAudio, targetAudio)
+                    savedPaths.add(targetAudio.absolutePath)
+                    totalBytes = targetAudio.length()
+
+                    val targetThumb = storage.thumbFileFor(category, taskId)
+                    if (extracted.thumbFile != null && extracted.thumbFile.exists()) {
+                        moveFile(extracted.thumbFile, targetThumb)
+                    }
+
+                    val finalDuration = if (extracted.durationMs > 0L) {
+                        extracted.durationMs
+                    } else {
+                        storage.readDurationMs(targetAudio)
+                    }
+
+                    reelDao.insert(
+                        ReelEntity(
+                            id = taskId,
+                            category = category,
+                            sourceUrl = url,
+                            platform = extracted.platform,
+                            title = extracted.title,
+                            localVideoPath = targetAudio.absolutePath,
+                            thumbPath = targetThumb.takeIf { it.exists() }?.absolutePath.orEmpty(),
+                            durationMs = finalDuration,
+                            fileSizeBytes = totalBytes,
+                            createdAt = System.currentTimeMillis(),
+                            mediaType = MediaType.AUDIO,
+                            carouselPaths = ""
+                        )
+                    )
+                } else if (extracted.mediaType == MediaType.VIDEO) {
                     val srcVideo = extracted.mediaFiles.first()
                     val ext = srcVideo.extension.lowercase().ifBlank { "mp4" }
                     val targetVideo = storage.videoFileFor(category, taskId, ext)
@@ -229,9 +266,14 @@ class DownloadWorker(
                     errorLog = null
                 )
 
-                val doneTitle = if (isPrivate) "Private item saved" else "Download complete"
+                val doneTitle = when {
+                    isPrivate -> "Private item saved"
+                    category == VaultCategory.MUSIC -> "Track saved"
+                    else -> "Download complete"
+                }
                 val doneText = when {
                     isPrivate -> "Saved to locked vault"
+                    category == VaultCategory.MUSIC -> extracted.title.take(64).ifBlank { "Saved to Music" }
                     extracted.mediaFiles.size > 1 -> "Saved ${extracted.mediaFiles.size} photos to vault"
                     else -> extracted.title.take(64).ifBlank { "Saved to vault" }
                 }

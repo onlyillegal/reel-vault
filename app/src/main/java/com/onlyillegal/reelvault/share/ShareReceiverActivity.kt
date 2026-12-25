@@ -24,6 +24,7 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
@@ -124,10 +125,10 @@ class ShareReceiverActivity : ComponentActivity() {
                             )
                             Spacer(modifier = Modifier.height(18.dp))
 
-                            // Two 1-tap Liquid Glass destination icon buttons (SFW vs NSFW Lock)
+                            // Three 1-tap Liquid Glass destination icon buttons (Main Vault / Music / Private)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(12.dp)
+                                horizontalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
                                 LiquidGlassSurface(
                                     modifier = Modifier
@@ -145,7 +146,26 @@ class ShareReceiverActivity : ComponentActivity() {
                                         imageVector = Icons.Rounded.SmartDisplay,
                                         contentDescription = "Save to Vault",
                                         tint = VaultColors.TextPrimary,
-                                        modifier = Modifier.size(28.dp)
+                                        modifier = Modifier.size(26.dp)
+                                    )
+                                }
+                                LiquidGlassSurface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(60.dp)
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            enqueueAndClose(url, VaultCategory.MUSIC)
+                                        },
+                                    shape = RoundedCornerShape(22.dp),
+                                    fillColor = VaultColors.GlassFill,
+                                    borderColor = VaultColors.GlassBorderSpecular
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.MusicNote,
+                                        contentDescription = "Save to Music",
+                                        tint = VaultColors.TextPrimary,
+                                        modifier = Modifier.size(25.dp)
                                     )
                                 }
                                 LiquidGlassSurface(
@@ -164,7 +184,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                         imageVector = Icons.Rounded.Lock,
                                         contentDescription = "Save privately",
                                         tint = VaultColors.TextPrimary,
-                                        modifier = Modifier.size(26.dp)
+                                        modifier = Modifier.size(24.dp)
                                     )
                                 }
                             }
@@ -193,12 +213,11 @@ class ShareReceiverActivity : ComponentActivity() {
         val app = application as ReelVaultApp
         val appCtx = applicationContext
         app.downloadScheduler.enqueue(url, category) { queued ->
-            val msg = if (!queued) {
-                "Already saved in vault"
-            } else if (category == VaultCategory.NSFW) {
-                "Queued privately"
-            } else {
-                "Queued to vault"
+            val msg = when {
+                !queued -> "Already saved in vault"
+                category == VaultCategory.NSFW -> "Queued privately"
+                category == VaultCategory.MUSIC -> "Queued to Music"
+                else -> "Queued to vault"
             }
             Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
         }

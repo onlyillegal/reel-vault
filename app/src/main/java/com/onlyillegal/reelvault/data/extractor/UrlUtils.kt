@@ -31,6 +31,14 @@ object UrlUtils {
             clean.endsWith(".gif") || clean.endsWith(".heic")
     }
 
+    fun isDirectAudioUrl(url: String): Boolean {
+        val clean = url.substringBefore('?').substringBefore('#').lowercase()
+        return clean.endsWith(".mp3") || clean.endsWith(".m4a") ||
+            clean.endsWith(".aac") || clean.endsWith(".ogg") ||
+            clean.endsWith(".opus") || clean.endsWith(".flac") ||
+            clean.endsWith(".wav")
+    }
+
     fun isInstagramUrl(url: String): Boolean {
         val host = hostOf(url)
         return host.contains("instagram.com") || host.contains("instagr.am")
@@ -50,7 +58,12 @@ object UrlUtils {
     fun inferExtensionFromUrl(url: String, defaultExt: String): String {
         val clean = url.substringBefore('?').substringBefore('#').lowercase()
         val ext = clean.substringAfterLast('.', "")
-        return if (ext in setOf("mp4", "mov", "webm", "m4v", "mkv", "jpg", "jpeg", "png", "webp", "gif", "heic")) {
+        return if (ext in setOf(
+                "mp4", "mov", "webm", "m4v", "mkv",
+                "jpg", "jpeg", "png", "webp", "gif", "heic",
+                "mp3", "m4a", "aac", "ogg", "opus", "flac", "wav"
+            )
+        ) {
             ext
         } else {
             defaultExt
@@ -65,7 +78,7 @@ object UrlUtils {
             isYouTubeUrl(url) -> "YouTube"
             host.contains("twitter.com") || host.contains("x.com") || host.contains("t.co") -> "X"
             host.contains("tiktok.com") -> "TikTok"
-            isDirectMediaUrl(url) || isDirectImageUrl(url) -> "Direct"
+            isDirectMediaUrl(url) || isDirectImageUrl(url) || isDirectAudioUrl(url) -> "Direct"
             host.isNotBlank() -> host.removePrefix("www.").substringBefore('.').replaceFirstChar { it.uppercase() }
             else -> "Link"
         }

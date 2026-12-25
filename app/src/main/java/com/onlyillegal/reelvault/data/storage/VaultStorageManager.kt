@@ -98,6 +98,9 @@ class VaultStorageManager(private val context: Context) {
     fun videoFileFor(category: VaultCategory, id: String, ext: String = "mp4"): File =
         File(categoryDir(category), "$id.${ext.lowercase().ifBlank { "mp4" }}")
 
+    fun audioFileFor(category: VaultCategory, id: String, ext: String = "m4a"): File =
+        File(categoryDir(category), "$id.${ext.lowercase().ifBlank { "m4a" }}")
+
     fun photoFileFor(category: VaultCategory, id: String, index: Int = 0, ext: String = "jpg"): File {
         val cleanExt = ext.lowercase().ifBlank { "jpg" }
         val suffix = if (index == 0) "" else "_$index"

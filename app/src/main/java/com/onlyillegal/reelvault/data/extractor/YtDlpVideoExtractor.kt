@@ -31,6 +31,7 @@ class YtDlpVideoExtractor(
     private var initialized = false
 
     private val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v")
+    private val audioExts = setOf("m4a", "mp3", "aac", "ogg", "opus", "flac", "wav", "weba")
     private val imageExts = setOf("jpg", "jpeg", "png", "webp", "gif", "heic")
     private val browserUserAgent =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
@@ -73,6 +74,7 @@ class YtDlpVideoExtractor(
         referer: String?,
         userAgent: String?,
         cookieHeaderOverride: String?,
+        audioOnly: Boolean,
         onProgress: (progress: Float, etaSeconds: Long, statusLine: String) -> Unit
     ): Result<ExtractedMedia> = withContext(Dispatchers.IO) {
         val logBuilder = StringBuilder()
@@ -88,6 +90,7 @@ class YtDlpVideoExtractor(
 
         logBuilder.appendLine("=== ReelVault Download Log ===")
         logBuilder.appendLine("Platform: $platform")
+        logBuilder.appendLine("Mode: ${if (audioOnly) "AUDIO_ONLY" else "MEDIA"}")
         logBuilder.appendLine("URL: $url")
         logBuilder.appendLine(
             "Cookies: ${
@@ -102,6 +105,72 @@ class YtDlpVideoExtractor(
         if (!userAgent.isNullOrBlank()) logBuilder.appendLine("User-Agent override: present")
 
         runCatching {
+            // 0. Audio-only extraction path (Music vault or direct audio URL)
+            if (audioOnly || UrlUtils.isDirectAudioUrl(url)) {
+                if (UrlUtils.isDirectAudioUrl(url)) {
+                    logBuilder.appendLine("[Strategy] Direct audio download via OkHttp")
+                    val direct = downloadDirectAudio(
+                        urlStr = url,
+                        jobDir = jobDir,
+                        taskId = taskId,
+                        platform = platform,
+                        cookieHeader = cookieHeader,
+                        referer = referer,
+                        userAgent = userAgent,
+                        onProgress = onProgress,
+                        logBuilder = logBuilder
+                    )
+                    if (direct != null) return@runCatching direct
+                }
+
+                ensureInitialized()
+                onProgress(0f, 0L, "Extracting audio")
+                logBuilder.appendLine("yt-dlp version: ${currentVersion() ?: "unknown"}")
+
+                val masterCookieSnapshot = validCookies?.let { runCatching { it.readText() }.getOrNull() }
+                var lastAudioErr: Throwable? = null
+                val audioStrategies = listOf(true, false) // true = convert to m4a, false = keep original container
+                for ((idx, convertToM4a) in audioStrategies.withIndex()) {
+                    jobDir.listFiles()?.forEach { it.deleteRecursively() }
+                    logBuilder.appendLine("\n[Audio Attempt ${idx + 1}/${audioStrategies.size}] convertToM4a=$convertToM4a")
+
+                    val tempCookieCopy = if (UrlUtils.isRedditUrl(url)) {
+                        File(jobDir, "cookies_copy_${taskId}.txt").apply {
+                            writeText(RedditFallbackHelpers.ensureOver18InNetscapeCookies(masterCookieSnapshot))
+                        }
+                    } else if (masterCookieSnapshot != null) {
+                        File(jobDir, "cookies_copy_${taskId}.txt").apply { writeText(masterCookieSnapshot) }
+                    } else {
+                        null
+                    }
+
+                    try {
+                        val audioResult = executeYtDlpAudioAttempt(
+                            url = url,
+                            taskId = taskId,
+                            jobDir = jobDir,
+                            platform = platform,
+                            cookiesFile = tempCookieCopy,
+                            referer = referer,
+                            userAgent = userAgent,
+                            cookieHeader = if (tempCookieCopy == null) cleanCookieOverride else null,
+                            convertToM4a = convertToM4a,
+                            onProgress = onProgress,
+                            logBuilder = logBuilder
+                        )
+                        if (audioResult != null) return@runCatching audioResult
+                    } catch (e: Throwable) {
+                        lastAudioErr = e
+                        logBuilder.appendLine("ERROR: ${e.message ?: e.javaClass.simpleName}")
+                    } finally {
+                        tempCookieCopy?.delete()
+                    }
+                }
+
+                val summary = buildFriendlyErrorSummary(platform, lastAudioErr?.message, validCookies != null)
+                throw ExtractorException(summary, logBuilder.toString())
+            }
+
             // 1. Direct Image fast path (zero compression, untouched original bytes)
             if (UrlUtils.isDirectImageUrl(url)) {
                 logBuilder.appendLine("[Strategy] Direct image download")
@@ -2318,6 +2387,170 @@ class YtDlpVideoExtractor(
             }
         }
         return bestUrl
+    }
+
+    private fun executeYtDlpAudioAttempt(
+        url: String,
+        taskId: String,
+        jobDir: File,
+        platform: String,
+        cookiesFile: File?,
+        referer: String?,
+        userAgent: String?,
+        cookieHeader: String?,
+        convertToM4a: Boolean,
+        onProgress: (Float, Long, String) -> Unit,
+        logBuilder: StringBuilder
+    ): ExtractedMedia? {
+        val request = YoutubeDLRequest(url).apply {
+            addOption("-f", "bestaudio/best")
+            if (convertToM4a) {
+                addOption("-x")
+                addOption("--audio-format", "m4a")
+            }
+            addOption("--no-playlist")
+            addOption("--no-mtime")
+            addOption("--write-thumbnail")
+            addOption("--convert-thumbnails", "jpg")
+            addOption("--write-info-json")
+            addOption("--restrict-filenames")
+            addOption("--newline")
+            addOption("--retries", "3")
+            addOption("--fragment-retries", "3")
+            addOption("--concurrent-fragments", "3")
+            addOption("--no-check-certificates")
+            addOption("-o", "${jobDir.absolutePath}/${taskId}_%(autonumber)03d.%(ext)s")
+
+            if (cookiesFile != null) {
+                addOption("--cookies", cookiesFile.absolutePath)
+            }
+            if (!referer.isNullOrBlank()) {
+                addOption("--referer", referer)
+            }
+            addOption("--user-agent", userAgent?.takeIf { it.isNotBlank() } ?: browserUserAgent)
+            if (!cookieHeader.isNullOrBlank()) {
+                addOption("--add-header", "Cookie: $cookieHeader")
+            }
+        }
+
+        val response = YoutubeDL.getInstance().execute(request, taskId) { progress, etaInSeconds, line ->
+            val clamped = (progress / 100f).coerceIn(0f, 1f)
+            onProgress(clamped, etaInSeconds.coerceAtLeast(0L), line)
+        }
+
+        if (response.err.isNotBlank()) {
+            logBuilder.appendLine("STDERR: ${response.err.take(2500)}")
+        }
+        if (response.out.isNotBlank()) {
+            logBuilder.appendLine("STDOUT: ${response.out.take(1500)}")
+        }
+
+        val allFiles = jobDir.listFiles()?.filter { it.isFile }?.sortedBy { it.name }.orEmpty()
+        val infoTitle = readTitleFromInfoJson(allFiles.firstOrNull { it.extension.equals("json", true) })
+        val thumbFile = allFiles.firstOrNull { it.extension.lowercase() in imageExts && it.length() > 1024L }
+
+        val candidateAudioFiles = allFiles.filter {
+            it.extension.lowercase() in audioExts && it.length() > 1024L
+        }
+        val primaryAudio = candidateAudioFiles.maxByOrNull { it.length() }
+            ?: allFiles.filter {
+                val ext = it.extension.lowercase()
+                ext !in imageExts && ext != "json" && ext != "txt" && ext != "part" && ext != "ytdl" && it.length() > 1024L
+            }.maxByOrNull { it.length() }
+            ?: return null
+
+        val durationMs = readDurationMs(primaryAudio)
+        val fallbackTitle = primaryAudio.nameWithoutExtension
+            .removePrefix("${taskId}_")
+            .removePrefix("001")
+            .replace('_', ' ')
+            .replace('-', ' ')
+            .trim()
+            .ifBlank { filenameTitleFromUrl(url, "$platform track") }
+
+        return ExtractedMedia(
+            mediaType = MediaType.AUDIO,
+            mediaFiles = listOf(primaryAudio),
+            thumbFile = thumbFile,
+            title = infoTitle.ifBlank { fallbackTitle }.take(120),
+            platform = platform,
+            durationMs = durationMs,
+            fileSizeBytes = primaryAudio.length()
+        )
+    }
+
+    private fun downloadDirectAudio(
+        urlStr: String,
+        jobDir: File,
+        taskId: String,
+        platform: String,
+        cookieHeader: String?,
+        referer: String? = null,
+        userAgent: String? = null,
+        onProgress: (Float, Long, String) -> Unit,
+        logBuilder: StringBuilder
+    ): ExtractedMedia? {
+        return runCatching {
+            val reqBuilder = Request.Builder()
+                .url(urlStr)
+                .header("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: browserUserAgent)
+            if (!referer.isNullOrBlank()) reqBuilder.header("Referer", referer)
+            if (!cookieHeader.isNullOrBlank()) reqBuilder.header("Cookie", cookieHeader)
+
+            httpClient.newCall(reqBuilder.build()).execute().use { resp ->
+                logBuilder.appendLine("[DirectAudio] HTTP ${resp.code} for $urlStr")
+                if (!resp.isSuccessful) return null
+                val body = resp.body ?: return null
+                val contentType = resp.header("Content-Type").orEmpty().lowercase()
+                val defaultExt = when {
+                    contentType.contains("mpeg") || contentType.contains("mp3") -> "mp3"
+                    contentType.contains("mp4") || contentType.contains("m4a") -> "m4a"
+                    contentType.contains("aac") -> "aac"
+                    contentType.contains("ogg") -> "ogg"
+                    contentType.contains("opus") -> "opus"
+                    contentType.contains("flac") -> "flac"
+                    contentType.contains("wav") -> "wav"
+                    else -> "m4a"
+                }
+                val ext = UrlUtils.inferExtensionFromUrl(urlStr, defaultExt)
+                val outFile = File(jobDir, "$taskId.$ext")
+                val total = body.contentLength()
+                var downloaded = 0L
+                val startedAt = System.currentTimeMillis()
+                body.byteStream().use { input ->
+                    FileOutputStream(outFile).use { output ->
+                        val buf = ByteArray(64 * 1024)
+                        var read: Int
+                        while (input.read(buf).also { read = it } != -1) {
+                            output.write(buf, 0, read)
+                            downloaded += read
+                            if (total > 0L) {
+                                val pct = (downloaded.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                                val elapsedSec = ((System.currentTimeMillis() - startedAt) / 1000.0).coerceAtLeast(0.1)
+                                val speed = downloaded / elapsedSec
+                                val eta = if (speed > 0) ((total - downloaded) / speed).toLong() else 0L
+                                onProgress(pct, eta, "Downloading audio")
+                            }
+                        }
+                    }
+                }
+                if (outFile.length() < 1024L) {
+                    outFile.delete()
+                    return null
+                }
+                ExtractedMedia(
+                    mediaType = MediaType.AUDIO,
+                    mediaFiles = listOf(outFile),
+                    thumbFile = null,
+                    title = filenameTitleFromUrl(urlStr, "$platform track"),
+                    platform = platform,
+                    durationMs = readDurationMs(outFile),
+                    fileSizeBytes = outFile.length()
+                )
+            }
+        }.onFailure { err ->
+            logBuilder.appendLine("[DirectAudio] Error: ${err.message}")
+        }.getOrNull()
     }
 
     private fun downloadDirectVideo(

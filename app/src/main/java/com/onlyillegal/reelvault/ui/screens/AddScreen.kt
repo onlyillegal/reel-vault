@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SmartDisplay
@@ -340,7 +341,7 @@ fun AddScreen(
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         LiquidGlassSurface(
                             modifier = Modifier
@@ -354,9 +355,27 @@ fun AddScreen(
                         ) {
                             Icon(
                                 imageVector = Icons.Rounded.SmartDisplay,
-                                contentDescription = "Save to SFW",
+                                contentDescription = "Save to Main Vault",
                                 tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
-                                modifier = Modifier.size(28.dp)
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(58.dp)
+                                .clickable(enabled = isUrlValid) { submitCategory(VaultCategory.MUSIC) },
+                            shape = RoundedCornerShape(22.dp),
+                            fillColor = if (isUrlValid) VaultColors.GlassFillStrong else VaultColors.GlassFillSubtle,
+                            borderColor = if (isUrlValid) config.specularBorderColor else config.defaultBorderColor,
+                            specularAlpha = if (isUrlValid) 0.12f else 0.04f
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.MusicNote,
+                                contentDescription = "Save to Music",
+                                tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
+                                modifier = Modifier.size(25.dp)
                             )
                         }
 
@@ -374,7 +393,7 @@ fun AddScreen(
                                 imageVector = Icons.Rounded.Lock,
                                 contentDescription = "Save privately",
                                 tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
-                                modifier = Modifier.size(26.dp)
+                                modifier = Modifier.size(24.dp)
                             )
                         }
                     }

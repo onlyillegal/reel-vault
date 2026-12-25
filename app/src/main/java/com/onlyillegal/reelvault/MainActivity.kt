@@ -29,9 +29,6 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.rounded.MusicNote
-import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -67,9 +64,13 @@ import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.components.NsfwConfirmDialog
 import com.onlyillegal.reelvault.ui.components.VaultTab
+import com.onlyillegal.reelvault.ui.player.MusicPlayerController
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.screens.AddScreen
 import com.onlyillegal.reelvault.ui.screens.InAppBrowserScreen
+import com.onlyillegal.reelvault.ui.screens.MusicMiniPlayerBar
+import com.onlyillegal.reelvault.ui.screens.MusicScreen
+import com.onlyillegal.reelvault.ui.screens.NowPlayingScreen
 import com.onlyillegal.reelvault.ui.screens.PhotoViewerScreen
 import com.onlyillegal.reelvault.ui.screens.SettingsScreen
 import com.onlyillegal.reelvault.ui.screens.VaultFeedScreen
@@ -97,6 +98,7 @@ private sealed interface SectionViewMode {
 class MainActivity : FragmentActivity() {
 
     private lateinit var pooledPlayer: PooledReelPlayer
+    private lateinit var musicController: MusicPlayerController
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -110,6 +112,10 @@ class MainActivity : FragmentActivity() {
         val scheduler = app.downloadScheduler
 
         pooledPlayer = PooledReelPlayer(this)
+        musicController = MusicPlayerController(
+            context = this,
+            onPlaybackStarted = { pooledPlayer.pause() }
+        )
 
         setContent {
             ReelVaultTheme {
@@ -121,6 +127,21 @@ class MainActivity : FragmentActivity() {
                 val musicAll by reelDao.observeByCategory(VaultCategory.MUSIC).collectAsState(emptyList())
                 val downloadTasks by taskDao.observeActiveAndFailed().collectAsState(emptyList())
                 val settings by prefs.settingsFlow.collectAsState(VaultSettings())
+
+                val musicQueue by musicController.queue.collectAsState()
+                val currentMusicTrack by musicController.currentTrack.collectAsState()
+                val currentMusicIndex by musicController.currentIndex.collectAsState()
+                val isMusicPlaying by musicController.isPlaying.collectAsState()
+                val musicPositionMs by musicController.positionMs.collectAsState()
+                val musicDurationMs by musicController.durationMs.collectAsState()
+                val musicShuffleEnabled by musicController.shuffleEnabled.collectAsState()
+                val musicRepeatMode by musicController.repeatMode.collectAsState()
+                val isVideoPlaying by pooledPlayer.isPlaying.collectAsState()
+                var showNowPlaying by remember { mutableStateOf(false) }
+
+                LaunchedEffect(isVideoPlaying) {
+                    if (isVideoPlaying) musicController.pause()
+                }
 
                 val sfwShorts = remember(sfwAll) { sfwAll.filter { it.isShortVideo } }
                 val sfwLongVideos = remember(sfwAll) { sfwAll.filter { it.isLongVideo } }
@@ -412,6 +433,9 @@ class MainActivity : FragmentActivity() {
 
                 fun deleteItem(entity: ReelEntity) {
                     scope.launch {
+                        if (entity.category == VaultCategory.MUSIC) {
+                            musicController.handleTrackDeleted(entity.id)
+                        }
                         storage.deleteClipFiles(entity)
                         reelDao.delete(entity)
                         if (entity.mediaType == MediaType.PHOTO) {
@@ -436,6 +460,10 @@ class MainActivity : FragmentActivity() {
 
                 fun nukeCategory(category: VaultCategory) {
                     scope.launch {
+                        if (category == VaultCategory.MUSIC) {
+                            musicController.stopAndClear()
+                            showNowPlaying = false
+                        }
                         val items = reelDao.getByCategory(category)
                         items.forEach { storage.deleteClipFiles(it) }
                         storage.clearCategoryFiles(category)
@@ -506,7 +534,11 @@ class MainActivity : FragmentActivity() {
                             nsfwViewMode is SectionViewMode.VideoViewer ||
                             nsfwViewMode is SectionViewMode.WatchVideo))
                 LaunchedEffect(inVideoViewer) {
-                    if (!inVideoViewer) pooledPlayer.pause()
+                    if (!inVideoViewer) {
+                        pooledPlayer.pause()
+                    } else {
+                        musicController.pause()
+                    }
                 }
 
                 val glassConfig = remember(
@@ -537,12 +569,11 @@ class MainActivity : FragmentActivity() {
                                     tasks = downloadTasks,
                                     onEnqueue = { url, category ->
                                         scheduler.enqueue(url, category) { queued ->
-                                            val msg = if (!queued) {
-                                                "Already saved in vault"
-                                            } else if (category == VaultCategory.NSFW) {
-                                                "Queued privately"
-                                            } else {
-                                                "Queued to vault"
+                                            val msg = when {
+                                                !queued -> "Already saved in vault"
+                                                category == VaultCategory.NSFW -> "Queued privately"
+                                                category == VaultCategory.MUSIC -> "Queued to Music"
+                                                else -> "Queued to vault"
                                             }
                                             showToast(msg)
                                         }
@@ -555,34 +586,22 @@ class MainActivity : FragmentActivity() {
                             }
 
                             VaultTab.MUSIC -> {
-                                Box(
-                                    modifier = Modifier
-                                        .fillMaxSize()
-                                        .background(glassConfig.canvasColor),
-                                    contentAlignment = Alignment.Center
-                                ) {
-                                    Column(
-                                        horizontalAlignment = Alignment.CenterHorizontally,
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.MusicNote,
-                                            contentDescription = null,
-                                            tint = VaultColors.TextSecondary,
-                                            modifier = Modifier.size(40.dp)
-                                        )
-                                        Text(
-                                            text = "Music library — coming in Phase 4",
-                                            style = MaterialTheme.typography.titleMedium,
-                                            color = VaultColors.TextPrimary
-                                        )
-                                        Text(
-                                            text = if (musicAll.size == 1) "1 track" else "${musicAll.size} tracks",
-                                            style = MaterialTheme.typography.bodySmall,
-                                            color = VaultColors.TextSecondary
-                                        )
-                                    }
-                                }
+                                MusicScreen(
+                                    tracks = musicAll,
+                                    currentTrack = currentMusicTrack,
+                                    isPlaying = isMusicPlaying,
+                                    hasMiniPlayer = currentMusicTrack != null,
+                                    onPlayTrack = { queue, index ->
+                                        pooledPlayer.pause()
+                                        musicController.playQueue(queue, startIndex = index, shuffle = false)
+                                    },
+                                    onShufflePlay = { queue ->
+                                        pooledPlayer.pause()
+                                        musicController.playQueue(queue, startIndex = 0, shuffle = true)
+                                    },
+                                    onDeleteTrack = ::deleteItem,
+                                    onCopyLink = ::showToast
+                                )
                             }
 
                             VaultTab.SFW -> {
@@ -986,37 +1005,55 @@ class MainActivity : FragmentActivity() {
                             }
                         }
 
-                        // Floating 5-icon Liquid Glass Dock (hidden in Full-Screen viewer / WatchVideo / Browser modes)
+                        // Persistent Mini-Player Bar + Floating 5-icon Liquid Glass Dock
+                        val showDockAndMiniPlayer =
+                            !isFullscreen && !isLandscapeFullscreen && !inWatchVideo && !showInAppBrowser && !showNowPlaying
                         AnimatedVisibility(
-                            visible = !isFullscreen && !isLandscapeFullscreen && !inWatchVideo && !showInAppBrowser,
+                            visible = showDockAndMiniPlayer,
                             enter = fadeIn(),
                             exit = fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter)
                         ) {
-                            LiquidGlassDock(
-                                activeTab = activeTab,
-                                onSelectTab = { tab ->
-                                    isFullscreen = false
-                                    isLandscapeFullscreen = false
-                                    when (tab) {
-                                        VaultTab.SFW -> {
-                                            activeTab = VaultTab.SFW
-                                            sfwViewMode = SectionViewMode.Grid
-                                        }
-                                        VaultTab.MUSIC -> activeTab = VaultTab.MUSIC
-                                        VaultTab.ADD -> activeTab = VaultTab.ADD
-                                        VaultTab.NSFW -> {
-                                            if (activeTab == VaultTab.NSFW && isNsfwUnlocked) {
-                                                nsfwViewMode = SectionViewMode.Grid
-                                            } else {
-                                                // Direct biometric unlock — no intermediate confirmation dialog
-                                                enterLockedAfterGate()
-                                            }
-                                        }
-                                        VaultTab.SETTINGS -> activeTab = VaultTab.SETTINGS
-                                    }
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                currentMusicTrack?.let { track ->
+                                    MusicMiniPlayerBar(
+                                        track = track,
+                                        isPlaying = isMusicPlaying,
+                                        positionMs = musicPositionMs,
+                                        durationMs = musicDurationMs,
+                                        onOpenNowPlaying = { showNowPlaying = true },
+                                        onTogglePlayPause = { musicController.togglePlayPause() },
+                                        onSkipNext = { musicController.skipNext() }
+                                    )
                                 }
-                            )
+                                LiquidGlassDock(
+                                    activeTab = activeTab,
+                                    onSelectTab = { tab ->
+                                        isFullscreen = false
+                                        isLandscapeFullscreen = false
+                                        when (tab) {
+                                            VaultTab.SFW -> {
+                                                activeTab = VaultTab.SFW
+                                                sfwViewMode = SectionViewMode.Grid
+                                            }
+                                            VaultTab.MUSIC -> activeTab = VaultTab.MUSIC
+                                            VaultTab.ADD -> activeTab = VaultTab.ADD
+                                            VaultTab.NSFW -> {
+                                                if (activeTab == VaultTab.NSFW && isNsfwUnlocked) {
+                                                    nsfwViewMode = SectionViewMode.Grid
+                                                } else {
+                                                    // Direct biometric unlock — no intermediate confirmation dialog
+                                                    enterLockedAfterGate()
+                                                }
+                                            }
+                                            VaultTab.SETTINGS -> activeTab = VaultTab.SETTINGS
+                                        }
+                                    }
+                                )
+                            }
                         }
 
                         if (showInAppBrowser) {
@@ -1042,7 +1079,42 @@ class MainActivity : FragmentActivity() {
                             )
                         }
 
+                        LaunchedEffect(currentMusicTrack) {
+                            if (currentMusicTrack == null) showNowPlaying = false
+                        }
+
+                        if (showNowPlaying) {
+                            currentMusicTrack?.let { track ->
+                                NowPlayingScreen(
+                                    track = track,
+                                    queue = musicQueue,
+                                    currentIndex = currentMusicIndex,
+                                    isPlaying = isMusicPlaying,
+                                    positionMs = musicPositionMs,
+                                    durationMs = musicDurationMs,
+                                    shuffleEnabled = musicShuffleEnabled,
+                                    repeatMode = musicRepeatMode,
+                                    onDismiss = { showNowPlaying = false },
+                                    onTogglePlayPause = { musicController.togglePlayPause() },
+                                    onSeekTo = { musicController.seekTo(it) },
+                                    onSkipNext = { musicController.skipNext() },
+                                    onSkipPrevious = { musicController.skipPrevious() },
+                                    onToggleShuffle = { musicController.toggleShuffle() },
+                                    onCycleRepeat = { musicController.cycleRepeatMode() },
+                                    onJumpToIndex = { idx ->
+                                        pooledPlayer.pause()
+                                        musicController.playTrackAt(idx)
+                                    }
+                                )
+                            }
+                        }
+
                         // Quiet Liquid Glass toast pill
+                        val toastBottomPadding = when {
+                            isFullscreen -> 28.dp
+                            showDockAndMiniPlayer && currentMusicTrack != null -> 156.dp
+                            else -> 88.dp
+                        }
                         AnimatedVisibility(
                             visible = toastMessage != null,
                             enter = fadeIn(),
@@ -1050,7 +1122,7 @@ class MainActivity : FragmentActivity() {
                             modifier = Modifier
                                 .align(Alignment.BottomCenter)
                                 .navigationBarsPadding()
-                                .padding(bottom = if (isFullscreen) 28.dp else 88.dp)
+                                .padding(bottom = toastBottomPadding)
                         ) {
                             LiquidGlassSurface(
                                 shape = RoundedCornerShape(20.dp),
@@ -1145,6 +1217,7 @@ class MainActivity : FragmentActivity() {
     }
 
     override fun onDestroy() {
+        musicController.release()
         pooledPlayer.release()
         super.onDestroy()
     }

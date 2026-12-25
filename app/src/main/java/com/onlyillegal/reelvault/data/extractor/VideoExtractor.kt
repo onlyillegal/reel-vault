@@ -29,6 +29,7 @@ interface VideoExtractor {
         referer: String? = null,
         userAgent: String? = null,
         cookieHeaderOverride: String? = null,
+        audioOnly: Boolean = false,
         onProgress: (progress: Float, etaSeconds: Long, statusLine: String) -> Unit
     ): Result<ExtractedMedia>
 
