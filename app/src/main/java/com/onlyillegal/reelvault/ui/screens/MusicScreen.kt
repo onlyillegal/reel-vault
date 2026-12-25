@@ -1,11 +1,14 @@
 package com.onlyillegal.reelvault.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.basicMarquee
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,6 +26,9 @@ import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
@@ -30,6 +36,8 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -66,8 +74,10 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -90,7 +100,16 @@ import java.util.Date
 private val MusicAccent = Color(0xFF1DB954)
 private val MusicSurfaceCard = Color(0xFF121214)
 
-@OptIn(ExperimentalMaterial3Api::class)
+private enum class MusicFilterPill(val label: String) {
+    ALL("All"),
+    FAVORITES("Favorites"),
+    RECENT("Recent"),
+    YOUTUBE("YouTube"),
+    INSTAGRAM("Instagram"),
+    REDDIT("Reddit")
+}
+
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun MusicScreen(
     tracks: List<ReelEntity>,
@@ -100,22 +119,46 @@ fun MusicScreen(
     onPlayTrack: (queue: List<ReelEntity>, index: Int) -> Unit,
     onShufflePlay: (queue: List<ReelEntity>) -> Unit,
     onDeleteTrack: (ReelEntity) -> Unit,
-    onCopyLink: (String) -> Unit
+    onCopyLink: (String) -> Unit,
+    onToggleFavorite: (ReelEntity) -> Unit = {}
 ) {
     val config = LocalGlassConfig.current
     val clipboard = LocalClipboardManager.current
+    val haptics = LocalHapticFeedback.current
 
+    var activePill by remember { mutableStateOf(MusicFilterPill.ALL) }
+    var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var menuTrack by remember { mutableStateOf<ReelEntity?>(null) }
     var infoTrack by remember { mutableStateOf<ReelEntity?>(null) }
     var deleteConfirmTrack by remember { mutableStateOf<ReelEntity?>(null) }
 
-    val filteredTracks = remember(tracks, searchQuery) {
+    val filteredTracks = remember(tracks, activePill, searchQuery) {
+        val byPill = when (activePill) {
+            MusicFilterPill.ALL -> tracks
+            MusicFilterPill.FAVORITES -> tracks.filter { it.isFavorite }
+            MusicFilterPill.RECENT -> tracks.sortedByDescending { it.createdAt }.take(25)
+            MusicFilterPill.YOUTUBE -> tracks.filter {
+                it.platform.equals("YouTube", true) ||
+                    it.sourceUrl.contains("youtube.com", true) ||
+                    it.sourceUrl.contains("youtu.be", true)
+            }
+            MusicFilterPill.INSTAGRAM -> tracks.filter {
+                it.platform.equals("Instagram", true) ||
+                    it.sourceUrl.contains("instagram.com", true) ||
+                    it.sourceUrl.contains("instagr.am", true)
+            }
+            MusicFilterPill.REDDIT -> tracks.filter {
+                it.platform.equals("Reddit", true) ||
+                    it.sourceUrl.contains("reddit.com", true) ||
+                    it.sourceUrl.contains("redd.it", true)
+            }
+        }
         val q = searchQuery.trim().lowercase()
         if (q.isEmpty()) {
-            tracks
+            byPill
         } else {
-            tracks.filter {
+            byPill.filter {
                 it.title.lowercase().contains(q) ||
                     it.platform.lowercase().contains(q) ||
                     it.sourceUrl.lowercase().contains(q)
@@ -123,6 +166,7 @@ fun MusicScreen(
         }
     }
 
+    val gridPages = remember(filteredTracks) { filteredTracks.chunked(9) }
     val bottomContentPadding = if (hasMiniPlayer) 168.dp else 104.dp
 
     Column(
@@ -131,11 +175,11 @@ fun MusicScreen(
             .background(config.canvasColor)
             .statusBarsPadding()
     ) {
-        // Header
+        // Header: Title + Search toggle
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 20.dp, vertical = 14.dp),
+                .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.SpaceBetween
         ) {
@@ -145,95 +189,135 @@ fun MusicScreen(
                     style = MaterialTheme.typography.headlineLarge,
                     color = VaultColors.TextPrimary
                 )
-                Spacer(modifier = Modifier.height(2.dp))
                 Text(
-                    text = if (tracks.size == 1) "1 track" else "${tracks.size} tracks",
+                    text = if (filteredTracks.size == 1) "1 track" else "${filteredTracks.size} tracks",
                     style = MaterialTheme.typography.bodySmall,
                     color = VaultColors.TextSecondary
                 )
             }
-
-            if (filteredTracks.isNotEmpty()) {
-                Row(
-                    modifier = Modifier
-                        .clip(CircleShape)
-                        .background(MusicAccent)
-                        .clickable { onShufflePlay(filteredTracks) }
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Shuffle,
-                        contentDescription = "Shuffle Play",
-                        tint = Color.Black,
-                        modifier = Modifier.size(18.dp)
-                    )
-                    Text(
-                        text = "Shuffle Play",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = Color.Black
-                    )
-                }
-            }
-        }
-
-        // Search Bar
-        Box(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 16.dp)
-                .clip(RoundedCornerShape(14.dp))
-                .background(Color(0xFF141416))
-                .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
-                .padding(horizontal = 14.dp, vertical = 11.dp)
-        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
-                modifier = Modifier.fillMaxWidth()
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.Search,
-                    contentDescription = null,
-                    tint = VaultColors.TextSecondary,
-                    modifier = Modifier.size(18.dp)
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Box(modifier = Modifier.weight(1f)) {
-                    if (searchQuery.isEmpty()) {
-                        Text(
-                            text = "Search tracks, platforms…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = VaultColors.TextTertiary
+                if (filteredTracks.isNotEmpty()) {
+                    IconButton(onClick = { onShufflePlay(filteredTracks) }) {
+                        Icon(
+                            imageVector = Icons.Rounded.Shuffle,
+                            contentDescription = "Shuffle Play",
+                            tint = VaultColors.TextPrimary,
+                            modifier = Modifier.size(22.dp)
                         )
                     }
-                    BasicTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        singleLine = true,
-                        textStyle = TextStyle(
-                            color = VaultColors.TextPrimary,
-                            fontSize = 14.sp
-                        ),
-                        cursorBrush = SolidColor(MusicAccent),
-                        modifier = Modifier.fillMaxWidth()
-                    )
                 }
-                if (searchQuery.isNotEmpty()) {
+                IconButton(
+                    onClick = {
+                        searchExpanded = !searchExpanded
+                        if (!searchExpanded) searchQuery = ""
+                    }
+                ) {
                     Icon(
-                        imageVector = Icons.Rounded.Close,
-                        contentDescription = "Clear search",
-                        tint = VaultColors.TextSecondary,
-                        modifier = Modifier
-                            .size(18.dp)
-                            .clickable { searchQuery = "" }
+                        imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                        contentDescription = if (searchExpanded) "Close search" else "Search",
+                        tint = VaultColors.TextPrimary,
+                        modifier = Modifier.size(23.dp)
                     )
                 }
             }
         }
 
-        Spacer(modifier = Modifier.height(12.dp))
+        // Collapsible Search Bar
+        AnimatedVisibility(visible = searchExpanded) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 10.dp)
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color(0xFF141416))
+                    .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
+                    .padding(horizontal = 14.dp, vertical = 10.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = VaultColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search tracks, platforms…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = VaultColors.TextTertiary
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = TextStyle(
+                                color = VaultColors.TextPrimary,
+                                fontSize = 14.sp
+                            ),
+                            cursorBrush = SolidColor(MusicAccent),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        Icon(
+                            imageVector = Icons.Rounded.Close,
+                            contentDescription = "Clear search",
+                            tint = VaultColors.TextSecondary,
+                            modifier = Modifier
+                                .size(18.dp)
+                                .clickable { searchQuery = "" }
+                        )
+                    }
+                }
+            }
+        }
+
+        // Scrollable top filter pills: All · Favorites · Recent · YouTube · Instagram · Reddit
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            MusicFilterPill.entries.forEach { pill ->
+                val selected = activePill == pill
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(
+                            if (selected) VaultColors.TextPrimary else Color.White.copy(alpha = 0.08f)
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (selected) Color.Transparent else config.defaultBorderColor,
+                            shape = RoundedCornerShape(16.dp)
+                        )
+                        .clickable { activePill = pill }
+                        .padding(horizontal = 14.dp, vertical = 7.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = pill.label,
+                        style = MaterialTheme.typography.labelMedium,
+                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (selected) VaultColors.PitchBlack else VaultColors.TextPrimary
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(8.dp))
 
         if (filteredTracks.isEmpty()) {
             Box(
@@ -254,15 +338,19 @@ fun MusicScreen(
                         modifier = Modifier.size(44.dp)
                     )
                     Text(
-                        text = if (tracks.isEmpty()) "No music saved yet" else "No matching tracks",
+                        text = when {
+                            tracks.isEmpty() -> "No music saved yet"
+                            activePill == MusicFilterPill.FAVORITES -> "No favorite tracks yet"
+                            else -> "No matching tracks"
+                        },
                         style = MaterialTheme.typography.titleMedium,
                         color = VaultColors.TextPrimary
                     )
                     Text(
-                        text = if (tracks.isEmpty()) {
-                            "Paste or share a link to Music to extract audio"
-                        } else {
-                            "Try a different search query"
+                        text = when {
+                            tracks.isEmpty() -> "Paste or share a link to Music to extract audio"
+                            activePill == MusicFilterPill.FAVORITES -> "Mark songs as Favorite from the ⋮ menu"
+                            else -> "Try another filter or search query"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = VaultColors.TextSecondary
@@ -270,12 +358,199 @@ fun MusicScreen(
                 }
             }
         } else {
+            val gridPagerState = rememberPagerState(
+                pageCount = { gridPages.size.coerceAtLeast(1) }
+            )
+
             LazyColumn(
                 modifier = Modifier
                     .fillMaxWidth()
                     .weight(1f),
                 contentPadding = PaddingValues(bottom = bottomContentPadding)
             ) {
+                // Swipeable 3x3 rounded cover-art grid with bottom scrim title overlay + dot indicators
+                item(key = "ytm_cover_grid") {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(top = 4.dp, bottom = 10.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally
+                    ) {
+                        HorizontalPager(
+                            state = gridPagerState,
+                            contentPadding = PaddingValues(horizontal = 16.dp),
+                            pageSpacing = 12.dp,
+                            modifier = Modifier.fillMaxWidth()
+                        ) { pageIdx ->
+                            val pageTracks = gridPages.getOrNull(pageIdx).orEmpty()
+                            val baseIndex = pageIdx * 9
+                            val rows = pageTracks.chunked(3)
+                            Column(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                rows.forEachIndexed { rowIdx, rowItems ->
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        rowItems.forEachIndexed { colIdx, track ->
+                                            val globalIdx = baseIndex + rowIdx * 3 + colIdx
+                                            val isCurrent = currentTrack?.id == track.id
+                                            Box(
+                                                modifier = Modifier
+                                                    .weight(1f)
+                                                    .aspectRatio(1f)
+                                                    .clip(RoundedCornerShape(10.dp))
+                                                    .background(MusicSurfaceCard)
+                                                    .border(
+                                                        width = if (isCurrent) 1.5.dp else 0.5.dp,
+                                                        color = if (isCurrent) MusicAccent else Color.White.copy(alpha = 0.08f),
+                                                        shape = RoundedCornerShape(10.dp)
+                                                    )
+                                                    .combinedClickable(
+                                                        onClick = { onPlayTrack(filteredTracks, globalIdx) },
+                                                        onLongClick = {
+                                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                            menuTrack = track
+                                                        }
+                                                    )
+                                            ) {
+                                                MusicCoverArt(
+                                                    thumbPath = track.thumbPath,
+                                                    size = null,
+                                                    cornerRadius = 10.dp,
+                                                    fallbackIconSize = 30.dp,
+                                                    modifier = Modifier.fillMaxSize()
+                                                )
+                                                Box(
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomCenter)
+                                                        .fillMaxWidth()
+                                                        .height(48.dp)
+                                                        .background(
+                                                            Brush.verticalGradient(
+                                                                colors = listOf(
+                                                                    Color.Transparent,
+                                                                    Color.Black.copy(alpha = 0.84f)
+                                                                )
+                                                            )
+                                                        )
+                                                )
+                                                if (isCurrent) {
+                                                    Box(
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopEnd)
+                                                            .padding(5.dp)
+                                                            .size(20.dp)
+                                                            .background(Color.Black.copy(alpha = 0.72f), CircleShape),
+                                                        contentAlignment = Alignment.Center
+                                                    ) {
+                                                        Icon(
+                                                            imageVector = if (isPlaying) Icons.Rounded.GraphicEq else Icons.Rounded.PlayArrow,
+                                                            contentDescription = null,
+                                                            tint = MusicAccent,
+                                                            modifier = Modifier.size(13.dp)
+                                                        )
+                                                    }
+                                                }
+                                                Text(
+                                                    text = track.title,
+                                                    style = MaterialTheme.typography.labelMedium.copy(
+                                                        fontSize = 11.sp,
+                                                        lineHeight = 13.sp,
+                                                        fontWeight = FontWeight.Medium
+                                                    ),
+                                                    color = if (isCurrent) MusicAccent else Color.White,
+                                                    maxLines = 2,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    modifier = Modifier
+                                                        .align(Alignment.BottomStart)
+                                                        .padding(horizontal = 6.dp, vertical = 5.dp)
+                                                )
+                                            }
+                                        }
+                                        repeat(3 - rowItems.size) {
+                                            Spacer(modifier = Modifier.weight(1f))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (gridPages.size > 1) {
+                            Spacer(modifier = Modifier.height(10.dp))
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                val dotCount = gridPages.size.coerceAtMost(8)
+                                val activeDot = gridPagerState.currentPage.coerceIn(0, dotCount - 1)
+                                repeat(dotCount) { idx ->
+                                    Box(
+                                        modifier = Modifier
+                                            .size(if (idx == activeDot) 7.dp else 5.dp)
+                                            .background(
+                                                if (idx == activeDot) MusicAccent else Color.White.copy(alpha = 0.28f),
+                                                CircleShape
+                                            )
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Section header with "Play all" pill
+                item(key = "ytm_songs_header") {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 16.dp, vertical = 10.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column {
+                            Text(
+                                text = if (activePill == MusicFilterPill.ALL) "Quick picks & songs" else activePill.label,
+                                style = MaterialTheme.typography.titleMedium.copy(
+                                    fontSize = 18.sp,
+                                    fontWeight = FontWeight.Bold
+                                ),
+                                color = VaultColors.TextPrimary
+                            )
+                            Text(
+                                text = if (filteredTracks.size == 1) "1 song" else "${filteredTracks.size} songs",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VaultColors.TextSecondary
+                            )
+                        }
+                        Row(
+                            modifier = Modifier
+                                .clip(CircleShape)
+                                .background(MusicAccent)
+                                .clickable { onPlayTrack(filteredTracks, 0) }
+                                .padding(horizontal = 14.dp, vertical = 7.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = "Play all",
+                                tint = Color.Black,
+                                modifier = Modifier.size(17.dp)
+                            )
+                            Text(
+                                text = "Play all",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = Color.Black
+                            )
+                        }
+                    }
+                }
+
+                // Compact song rows with overflow menu
                 itemsIndexed(filteredTracks, key = { _, item -> item.id }) { index, track ->
                     val isCurrent = currentTrack?.id == track.id
                     MusicTrackRow(
@@ -290,7 +565,7 @@ fun MusicScreen(
         }
     }
 
-    // Track Action Sheet (Info, Copy Link, Delete)
+    // Track Action Sheet (Info, Favorite, Copy Link, Delete)
     menuTrack?.let { track ->
         ModalBottomSheet(
             onDismissRequest = { menuTrack = null },
@@ -341,6 +616,15 @@ fun MusicScreen(
                     onClick = {
                         menuTrack = null
                         infoTrack = track
+                    }
+                )
+                SheetActionRow(
+                    icon = if (track.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    label = if (track.isFavorite) "Remove Favorite" else "Favorite",
+                    tint = if (track.isFavorite) VaultColors.FavoriteHeart else VaultColors.TextPrimary,
+                    onClick = {
+                        menuTrack = null
+                        onToggleFavorite(track)
                     }
                 )
                 SheetActionRow(
@@ -916,7 +1200,8 @@ private fun MusicCoverArt(
     thumbPath: String,
     size: Dp?,
     cornerRadius: Dp,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    fallbackIconSize: Dp = 72.dp
 ) {
     val file = remember(thumbPath) {
         thumbPath.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
@@ -940,7 +1225,7 @@ private fun MusicCoverArt(
                 imageVector = Icons.Rounded.MusicNote,
                 contentDescription = null,
                 tint = VaultColors.TextTertiary,
-                modifier = Modifier.size(if (size != null) size * 0.45f else 72.dp)
+                modifier = Modifier.size(if (size != null) size * 0.45f else fallbackIconSize)
             )
         }
     }

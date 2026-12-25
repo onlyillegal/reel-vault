@@ -362,6 +362,7 @@ class YtDlpVideoExtractor(
             // Strictly highest original video + audio streams (no compression or downscaling)
             addOption("-f", "bestvideo+bestaudio/best")
             addOption("--merge-output-format", "mp4")
+            addOption("--postprocessor-args", "Merger+ffmpeg_o:-movflags +faststart")
             // Allow Instagram carousels to download all slides; skip playlists on YouTube etc.
             if (!isInstagram) {
                 addOption("--no-playlist")

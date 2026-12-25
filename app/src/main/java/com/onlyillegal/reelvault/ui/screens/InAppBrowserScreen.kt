@@ -97,9 +97,11 @@ private const val DEFAULT_START_URL = "https://www.google.com"
 data class DetectedStream(
     val url: String,
     val cleanUrl: String,
-    val badge: String, // MP4 / HLS / DASH / WEBM
+    val badge: String, // YT / MP4 / HLS / DASH / WEBM
     val host: String,
-    val filename: String
+    val filename: String,
+    val score: Int = 0,
+    val isYouTubePage: Boolean = false
 )
 
 internal fun loadAdblockHosts(context: Context): HashSet<String> {
@@ -144,17 +146,102 @@ private fun resolveBrowserInput(raw: String): String {
     }
 }
 
-private fun classifyMediaStream(rawUrl: String): DetectedStream? {
+private fun isYouTubeVideoPageUrl(rawUrl: String): Boolean {
+    val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return false
+    val host = uri.host?.lowercase()?.removePrefix("www.") ?: return false
+    val path = uri.path.orEmpty().lowercase()
+    val query = uri.rawQuery.orEmpty().lowercase()
+    return when {
+        host == "youtu.be" -> path.length > 1
+        host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" ->
+            (path == "/watch" && query.contains("v=")) ||
+                path.startsWith("/shorts/") && path.length > "/shorts/".length
+        else -> false
+    }
+}
+
+private fun canonicalYouTubeKey(rawUrl: String): String {
+    val uri = runCatching { URI(rawUrl.trim()) }.getOrNull() ?: return rawUrl.lowercase()
+    val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+    val path = uri.path.orEmpty()
+    val query = uri.rawQuery.orEmpty()
+    val videoId = when {
+        host == "youtu.be" -> path.trim('/').substringBefore('/')
+        path.startsWith("/shorts/") -> path.removePrefix("/shorts/").substringBefore('/').substringBefore('?')
+        else -> query.split('&')
+            .firstOrNull { it.startsWith("v=") }
+            ?.removePrefix("v=")
+            ?.substringBefore('&')
+            .orEmpty()
+    }
+    return if (videoId.isNotBlank()) "yt:$videoId" else rawUrl.substringBefore('#').lowercase()
+}
+
+private fun isJunkStreamUrl(lowerFullUrl: String, host: String): Boolean {
+    if (host.contains("googlevideo.com")) return true
+    val junkTokens = listOf(
+        "sprite", "storyboard", "thumb", "thumbnail", "preview", "teaser",
+        "poster", "avatar", "favicon", "analytics", "beacon", "pixel",
+        "1x1", "blank", "placeholder", "doubleclick", "googlesyndication",
+        "adserver", "s150x150", "s240x240", "144p", "240p", "160x", "320x"
+    )
+    return junkTokens.any { lowerFullUrl.contains(it) }
+}
+
+private fun computeStreamScore(badge: String, lowerFullUrl: String, filename: String): Int {
+    var score = when (badge) {
+        "HLS" -> 520
+        "MP4" -> 500
+        "WEBM" -> 420
+        "DASH" -> 400
+        else -> 100
+    }
+    val lowerName = filename.lowercase()
+    if (lowerName.contains("master") || lowerName.contains("playlist")) score += 80
+    if (lowerFullUrl.contains("1080") || lowerFullUrl.contains("2160") || lowerFullUrl.contains("4k")) score += 60
+    else if (lowerFullUrl.contains("720") || lowerFullUrl.contains("hd")) score += 40
+    else if (lowerFullUrl.contains("480") || lowerFullUrl.contains("360") || lowerFullUrl.contains("low")) score -= 45
+    if (lowerFullUrl.contains("clip") || lowerFullUrl.contains("sample") || lowerFullUrl.contains("tiny")) score -= 90
+    if (lowerFullUrl.contains("video")) score += 15
+    return score
+}
+
+private fun classifyMediaStream(rawUrl: String, adblockHosts: Set<String>): DetectedStream? {
     val trimmed = rawUrl.trim()
     if (!trimmed.startsWith("http://", ignoreCase = true) &&
         !trimmed.startsWith("https://", ignoreCase = true)
     ) {
         return null
     }
+
+    // 1. Pin YouTube watch / shorts / youtu.be URLs as Main Video (#1)
+    if (isYouTubeVideoPageUrl(trimmed)) {
+        val uri = runCatching { URI(trimmed) }.getOrNull()
+        val host = uri?.host?.lowercase()?.removePrefix("www.").orEmpty().ifBlank { "youtube.com" }
+        return DetectedStream(
+            url = trimmed,
+            cleanUrl = canonicalYouTubeKey(trimmed),
+            badge = "YT",
+            host = host,
+            filename = "Main Video",
+            score = 1000,
+            isYouTubePage = true
+        )
+    }
+
+    val uri = runCatching { URI(trimmed) }.getOrNull()
+    val host = uri?.host?.lowercase()?.removePrefix("www.").orEmpty().ifBlank { "stream" }
+
+    // Filter out ad hosts and raw googlevideo.com chunk/playback URLs
+    if (isBlockedAdHost(host, adblockHosts)) return null
+
+    val lowerFull = trimmed.lowercase()
+    if (isJunkStreamUrl(lowerFull, host)) return null
+
     val cleanUrl = trimmed.substringBefore('#').substringBefore('?')
     val lower = cleanUrl.lowercase()
 
-    // Ignore segments, subtitles, thumbnails, and sprites
+    // Ignore segments, subtitles, and static images
     if (lower.endsWith(".ts") ||
         lower.endsWith(".m4s") ||
         lower.endsWith(".vtt") ||
@@ -164,10 +251,7 @@ private fun classifyMediaStream(rawUrl: String): DetectedStream? {
         lower.endsWith(".png") ||
         lower.endsWith(".webp") ||
         lower.endsWith(".gif") ||
-        lower.endsWith(".svg") ||
-        lower.contains("sprite") ||
-        lower.contains("storyboard") ||
-        lower.contains("thumb")
+        lower.endsWith(".svg")
     ) {
         return null
     }
@@ -180,15 +264,14 @@ private fun classifyMediaStream(rawUrl: String): DetectedStream? {
         else -> return null
     }
 
-    val uri = runCatching { URI(trimmed) }.getOrNull()
-    val host = uri?.host?.lowercase()?.removePrefix("www.").orEmpty().ifBlank { "stream" }
     val rawName = cleanUrl.substringAfterLast('/').ifBlank { "media.${badge.lowercase()}" }
     return DetectedStream(
         url = trimmed,
         cleanUrl = cleanUrl.lowercase(),
         badge = badge,
         host = host,
-        filename = rawName.take(64)
+        filename = rawName.take(64),
+        score = computeStreamScore(badge, lowerFull, rawName)
     )
 }
 
@@ -207,11 +290,22 @@ private const val MEDIA_SCAN_JS = """
 (function() {
   try {
     function scan() {
+      var href = window.location ? window.location.href : '';
+      if (href && window.ReelVaultGrabber) {
+        var h = href.toLowerCase();
+        if (h.indexOf('youtube.com/watch') !== -1 ||
+            h.indexOf('m.youtube.com/watch') !== -1 ||
+            h.indexOf('youtube.com/shorts/') !== -1 ||
+            h.indexOf('m.youtube.com/shorts/') !== -1 ||
+            h.indexOf('youtu.be/') !== -1) {
+          window.ReelVaultGrabber.reportMedia(href);
+        }
+      }
       var els = document.querySelectorAll('video, video source, source');
       for (var i = 0; i < els.length; i++) {
         var el = els[i];
         var src = el.currentSrc || el.src || el.getAttribute('src');
-        if (src && src.indexOf('http') === 0 && window.ReelVaultGrabber) {
+        if (src && src.indexOf('http') === 0 && src.indexOf('googlevideo.com') === -1 && window.ReelVaultGrabber) {
           window.ReelVaultGrabber.reportMedia(src);
         }
       }
@@ -221,6 +315,8 @@ private const val MEDIA_SCAN_JS = """
       window.__rvObserverInstalled = true;
       var mo = new MutationObserver(function() { scan(); });
       mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
+      window.addEventListener('yt-navigate-finish', scan);
+      window.addEventListener('popstate', scan);
     }
   } catch (e) {}
 })();
@@ -230,8 +326,9 @@ private const val MEDIA_SCAN_JS = """
  * Minimal dark AMOLED In-App Browser with:
  * - Default-ON host-based adblocker (assets/adblock_hosts.txt)
  * - Popup blocking (WebChromeClient.onCreateWindow -> false)
- * - Non-DRM media sniffing via shouldInterceptRequest + JS <video>/<source> observer
- * - Floating "Download (N)" grabber pill -> bottom sheet with Main Vault / Private / Music destinations
+ * - YouTube SPA/page detection pinning current video as #1 ("Main Video")
+ * - Non-DRM media sniffing via shouldInterceptRequest + JS <video>/<source> observer with ranking & junk filtering
+ * - Floating "Download (N)" grabber pill -> bottom sheet with Main Video pinned and extra streams collapsed
  */
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -262,18 +359,35 @@ fun InAppBrowserScreen(
     var canGoBack by remember { mutableStateOf(false) }
     var canGoForward by remember { mutableStateOf(false) }
     var showStreamsSheet by remember { mutableStateOf(false) }
+    var showExtraStreams by remember { mutableStateOf(false) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     val detectedStreams = remember { mutableStateListOf<DetectedStream>() }
 
+    fun sortAndCapStreams() {
+        detectedStreams.sortByDescending { it.score }
+        while (detectedStreams.size > MAX_DETECTED_STREAMS) {
+            detectedStreams.removeAt(detectedStreams.lastIndex)
+        }
+    }
+
     fun recordStream(rawUrl: String) {
-        val stream = classifyMediaStream(rawUrl) ?: return
+        val stream = classifyMediaStream(rawUrl, adblockHosts) ?: return
         mainHandler.post {
-            if (detectedStreams.any { it.cleanUrl == stream.cleanUrl }) return@post
-            detectedStreams.add(0, stream)
-            if (detectedStreams.size > MAX_DETECTED_STREAMS) {
-                detectedStreams.removeAt(detectedStreams.lastIndex)
+            val existingIdx = detectedStreams.indexOfFirst { it.cleanUrl == stream.cleanUrl }
+            if (existingIdx >= 0) {
+                if (stream.isYouTubePage && detectedStreams[existingIdx].url != stream.url) {
+                    detectedStreams[existingIdx] = stream
+                    sortAndCapStreams()
+                }
+                return@post
             }
+            // If navigating to a new YouTube video page via SPA, replace any previous pinned YT page
+            if (stream.isYouTubePage) {
+                detectedStreams.removeAll { it.isYouTubePage }
+            }
+            detectedStreams.add(stream)
+            sortAndCapStreams()
         }
     }
 
@@ -486,6 +600,30 @@ fun InAppBrowserScreen(
                                 return scheme != "http" && scheme != "https"
                             }
 
+                            override fun doUpdateVisitedHistory(
+                                view: WebView?,
+                                url: String?,
+                                isReload: Boolean
+                            ) {
+                                super.doUpdateVisitedHistory(view, url, isReload)
+                                val newUrl = url ?: return
+                                mainHandler.post {
+                                    val changedPage = newUrl.substringBefore('#') != currentPageUrl.substringBefore('#')
+                                    currentPageUrl = newUrl
+                                    urlInput = newUrl
+                                    canGoBack = view?.canGoBack() == true
+                                    canGoForward = view?.canGoForward() == true
+                                    if (isYouTubeVideoPageUrl(newUrl)) {
+                                        if (changedPage) {
+                                            detectedStreams.clear()
+                                            showExtraStreams = false
+                                        }
+                                        recordStream(newUrl)
+                                    }
+                                    view?.evaluateJavascript(MEDIA_SCAN_JS, null)
+                                }
+                            }
+
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                                 val newUrl = url ?: return
                                 mainHandler.post {
@@ -494,6 +632,10 @@ fun InAppBrowserScreen(
                                     canGoBack = view?.canGoBack() == true
                                     canGoForward = view?.canGoForward() == true
                                     detectedStreams.clear()
+                                    showExtraStreams = false
+                                    if (isYouTubeVideoPageUrl(newUrl)) {
+                                        recordStream(newUrl)
+                                    }
                                 }
                             }
 
@@ -502,6 +644,9 @@ fun InAppBrowserScreen(
                                     if (!url.isNullOrBlank()) {
                                         currentPageUrl = url
                                         urlInput = url
+                                        if (isYouTubeVideoPageUrl(url)) {
+                                            recordStream(url)
+                                        }
                                     }
                                     canGoBack = view?.canGoBack() == true
                                     canGoForward = view?.canGoForward() == true
@@ -533,7 +678,10 @@ fun InAppBrowserScreen(
                 .padding(bottom = 22.dp)
         ) {
             LiquidGlassSurface(
-                modifier = Modifier.clickable { showStreamsSheet = true },
+                modifier = Modifier.clickable {
+                    showExtraStreams = false
+                    showStreamsSheet = true
+                },
                 shape = RoundedCornerShape(26.dp),
                 fillColor = VaultColors.GlassFillStrong,
                 borderColor = config.specularBorderColor,
@@ -568,8 +716,20 @@ fun InAppBrowserScreen(
     // Detected streams & destination picker sheet
     if (showStreamsSheet) {
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val topStream = detectedStreams.firstOrNull()
+        val extraStreams = if (detectedStreams.size > 1) detectedStreams.drop(1) else emptyList()
+        val visibleStreams = remember(detectedStreams.toList(), showExtraStreams) {
+            when {
+                topStream == null -> emptyList()
+                showExtraStreams -> listOf(topStream) + extraStreams
+                else -> listOf(topStream)
+            }
+        }
         ModalBottomSheet(
-            onDismissRequest = { showStreamsSheet = false },
+            onDismissRequest = {
+                showExtraStreams = false
+                showStreamsSheet = false
+            },
             sheetState = sheetState,
             containerColor = VaultColors.ElevatedSheet,
             contentColor = VaultColors.TextPrimary,
@@ -600,6 +760,7 @@ fun InAppBrowserScreen(
                             .clip(RoundedCornerShape(8.dp))
                             .clickable {
                                 detectedStreams.clear()
+                                showExtraStreams = false
                                 showStreamsSheet = false
                             }
                             .padding(horizontal = 8.dp, vertical = 4.dp)
@@ -613,15 +774,20 @@ fun InAppBrowserScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     items(
-                        items = detectedStreams,
+                        items = visibleStreams,
                         key = { it.cleanUrl }
                     ) { stream ->
+                        val isMain = topStream?.cleanUrl == stream.cleanUrl
                         Column(
                             modifier = Modifier
                                 .fillMaxWidth()
                                 .clip(RoundedCornerShape(14.dp))
-                                .background(Color(0xFF141417))
-                                .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
+                                .background(if (isMain) Color(0xFF19191E) else Color(0xFF141417))
+                                .border(
+                                    1.dp,
+                                    if (isMain) config.specularBorderColor else config.defaultBorderColor,
+                                    RoundedCornerShape(14.dp)
+                                )
                                 .padding(12.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
@@ -632,7 +798,11 @@ fun InAppBrowserScreen(
                             ) {
                                 Box(
                                     modifier = Modifier
-                                        .background(Color.White.copy(alpha = 0.14f), RoundedCornerShape(6.dp))
+                                        .background(
+                                            if (stream.isYouTubePage) VaultColors.SubtleDanger.copy(alpha = 0.24f)
+                                            else Color.White.copy(alpha = 0.14f),
+                                            RoundedCornerShape(6.dp)
+                                        )
                                         .padding(horizontal = 6.dp, vertical = 3.dp)
                                 ) {
                                     Text(
@@ -645,15 +815,28 @@ fun InAppBrowserScreen(
                                     )
                                 }
                                 Column(modifier = Modifier.weight(1f)) {
+                                    Row(
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        Text(
+                                            text = if (isMain) "Main Video" else stream.filename,
+                                            style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
+                                            color = VaultColors.TextPrimary,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                            modifier = Modifier.weight(1f, fill = false)
+                                        )
+                                        if (isMain && !stream.isYouTubePage) {
+                                            Text(
+                                                text = "Top",
+                                                style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                                color = VaultColors.SavedCheck
+                                            )
+                                        }
+                                    }
                                     Text(
-                                        text = stream.filename,
-                                        style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.Medium),
-                                        color = VaultColors.TextPrimary,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                    Text(
-                                        text = stream.host,
+                                        text = if (isMain && !stream.isYouTubePage) "${stream.host} · ${stream.filename}" else stream.host,
                                         style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
                                         color = VaultColors.TextSecondary,
                                         maxLines = 1,
@@ -706,6 +889,31 @@ fun InAppBrowserScreen(
                                         showStreamsSheet = false
                                         onDownloadStream(stream.url, VaultCategory.MUSIC, ref, ua, cookie)
                                     }
+                                )
+                            }
+                        }
+                    }
+
+                    if (extraStreams.isNotEmpty()) {
+                        item(key = "toggle_extra_streams") {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color.White.copy(alpha = 0.06f))
+                                    .border(1.dp, config.defaultBorderColor, RoundedCornerShape(12.dp))
+                                    .clickable { showExtraStreams = !showExtraStreams }
+                                    .padding(vertical = 11.dp),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Text(
+                                    text = if (showExtraStreams) {
+                                        "Hide extra streams"
+                                    } else {
+                                        "Show ${extraStreams.size} more ${if (extraStreams.size == 1) "stream" else "streams"}"
+                                    },
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VaultColors.TextSecondary
                                 )
                             }
                         }

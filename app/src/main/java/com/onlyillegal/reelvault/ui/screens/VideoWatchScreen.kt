@@ -3,12 +3,14 @@ package com.onlyillegal.reelvault.ui.screens
 import android.app.Activity
 import android.content.Context
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.widget.FrameLayout
 import androidx.activity.compose.BackHandler
 import androidx.annotation.OptIn
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
@@ -84,12 +86,15 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -102,7 +107,9 @@ import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -138,6 +145,8 @@ fun VideoWatchScreen(
 ) {
     val context = LocalContext.current
     val activity = context as? Activity
+    val view = LocalView.current
+    val density = LocalDensity.current
     val audioManager = remember(context) {
         context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
     }
@@ -155,6 +164,12 @@ fun VideoWatchScreen(
     val isPlaying by player.isPlaying.collectAsState()
     val endedSignal by player.endedSignal.collectAsState()
 
+    // Keep screen awake while video is actively playing
+    DisposableEffect(view, isPlaying) {
+        view.keepScreenOn = isPlaying
+        onDispose { view.keepScreenOn = false }
+    }
+
     var showOverlay by remember { mutableStateOf(true) }
     var overlayTick by remember { mutableIntStateOf(0) }
     var controlsLocked by remember { mutableStateOf(false) }
@@ -163,6 +178,7 @@ fun VideoWatchScreen(
 
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
+    var retrieverDurationMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
@@ -247,6 +263,26 @@ fun VideoWatchScreen(
         onMarkWatched(video)
     }
 
+    // Fallback duration via MediaMetadataRetriever when item.durationMs is missing
+    LaunchedEffect(activeVideo?.id, activeVideo?.localVideoPath) {
+        retrieverDurationMs = 0L
+        val video = activeVideo ?: return@LaunchedEffect
+        if (video.durationMs <= 0L) {
+            val probed = withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(video.localVideoPath)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                } catch (_: Throwable) {
+                    0L
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
+            retrieverDurationMs = probed
+        }
+    }
+
     // Reset lastPositionMs to 0 when playback reaches the end
     val watchEndedBaseline = remember(activeVideo?.id) { endedSignal }
     LaunchedEffect(endedSignal, activeVideo?.id) {
@@ -260,11 +296,16 @@ fun VideoWatchScreen(
     }
 
     // Track position & save progress roughly every 5 seconds
-    LaunchedEffect(activeVideo?.id) {
+    LaunchedEffect(activeVideo?.id, retrieverDurationMs) {
         var elapsedTicks = 0
         while (activeVideo != null) {
             val d = player.exoPlayer.duration
-            durationMs = if (d > 0L) d else activeVideo.durationMs
+            durationMs = when {
+                d != C.TIME_UNSET && d > 0L -> d
+                activeVideo.durationMs > 0L -> activeVideo.durationMs
+                retrieverDurationMs > 0L -> retrieverDurationMs
+                else -> 0L
+            }
             if (!isScrubbing) {
                 positionMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
             }
@@ -333,8 +374,15 @@ fun VideoWatchScreen(
         AspectRatioFrameLayout.RESIZE_MODE_FIT
     }
 
+    val swipeFullscreenThresholdPx = remember(density) { with(density) { 48.dp.toPx() } }
+
     fun seekRelative(deltaMs: Long) {
-        val dur = if (durationMs > 0L) durationMs else player.exoPlayer.duration.coerceAtLeast(0L)
+        val exoDur = player.exoPlayer.duration
+        val dur = when {
+            durationMs > 0L -> durationMs
+            exoDur != C.TIME_UNSET && exoDur > 0L -> exoDur
+            else -> 0L
+        }
         val cur = player.exoPlayer.currentPosition.coerceAtLeast(0L)
         val target = if (dur > 0L) (cur + deltaMs).coerceIn(0L, dur) else (cur + deltaMs).coerceAtLeast(0L)
         player.seekTo(target)
@@ -370,24 +418,83 @@ fun VideoWatchScreen(
                 modifier = Modifier.fillMaxSize()
             )
 
-            // Gesture layer (tap to toggle overlay, double-tap ±10s)
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .pointerInput(controlsLocked, durationMs) {
-                        detectTapGestures(
-                            onTap = {
-                                showOverlay = !showOverlay
-                                if (showOverlay) overlayTick++
-                            },
-                            onDoubleTap = { offset ->
-                                if (controlsLocked) return@detectTapGestures
-                                if (offset.x < size.width / 2f) seekRelative(-10_000L)
-                                else seekRelative(10_000L)
-                            }
-                        )
-                    }
-            )
+            // Side gesture zones (double-tap ±10s, tap to toggle overlay)
+            Row(modifier = Modifier.fillMaxSize()) {
+                // Left outer zone (-10s double-tap)
+                Box(
+                    modifier = Modifier
+                        .weight(0.28f)
+                        .fillMaxHeight()
+                        .pointerInput(controlsLocked, durationMs) {
+                            detectTapGestures(
+                                onTap = {
+                                    showOverlay = !showOverlay
+                                    if (showOverlay) overlayTick++
+                                },
+                                onDoubleTap = {
+                                    if (!controlsLocked) seekRelative(-10_000L)
+                                }
+                            )
+                        }
+                )
+                // Main center zone: instant single-tap toggle (no ~300ms onDoubleTap wait!) + swipe up/down fullscreen
+                Box(
+                    modifier = Modifier
+                        .weight(0.44f)
+                        .fillMaxHeight()
+                        .padding(bottom = 44.dp)
+                        .pointerInput(Unit) {
+                            detectTapGestures(
+                                onTap = {
+                                    showOverlay = !showOverlay
+                                    if (showOverlay) overlayTick++
+                                }
+                            )
+                        }
+                        .pointerInput(isFullscreenLandscape, controlsLocked, swipeFullscreenThresholdPx) {
+                            var dragTotal = 0f
+                            var triggered = false
+                            detectVerticalDragGestures(
+                                onDragStart = {
+                                    dragTotal = 0f
+                                    triggered = false
+                                },
+                                onDragEnd = { dragTotal = 0f },
+                                onDragCancel = { dragTotal = 0f },
+                                onVerticalDrag = { _, dragAmount ->
+                                    if (controlsLocked || triggered) return@detectVerticalDragGestures
+                                    dragTotal += dragAmount
+                                    if (!isFullscreenLandscape && dragTotal < -swipeFullscreenThresholdPx) {
+                                        triggered = true
+                                        onFullscreenChange(true)
+                                        overlayTick++
+                                    } else if (isFullscreenLandscape && dragTotal > swipeFullscreenThresholdPx) {
+                                        triggered = true
+                                        onFullscreenChange(false)
+                                        overlayTick++
+                                    }
+                                }
+                            )
+                        }
+                )
+                // Right outer zone (+10s double-tap)
+                Box(
+                    modifier = Modifier
+                        .weight(0.28f)
+                        .fillMaxHeight()
+                        .pointerInput(controlsLocked, durationMs) {
+                            detectTapGestures(
+                                onTap = {
+                                    showOverlay = !showOverlay
+                                    if (showOverlay) overlayTick++
+                                },
+                                onDoubleTap = {
+                                    if (!controlsLocked) seekRelative(10_000L)
+                                }
+                            )
+                        }
+                )
+            }
 
             // Fullscreen landscape vertical drag zones: Brightness (left), Volume (right)
             if (isFullscreenLandscape && !controlsLocked) {
@@ -437,8 +544,8 @@ fun VideoWatchScreen(
             // Double-tap ±10s feedback pill
             AnimatedVisibility(
                 visible = seekFeedback != null,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(animationSpec = tween(110)),
+                exit = fadeOut(animationSpec = tween(110)),
                 modifier = Modifier.align(Alignment.Center)
             ) {
                 LiquidGlassSurface(
@@ -469,8 +576,8 @@ fun VideoWatchScreen(
             // Brightness / Volume HUD bar (landscape drags)
             AnimatedVisibility(
                 visible = hudLabel != null && isFullscreenLandscape,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(animationSpec = tween(110)),
+                exit = fadeOut(animationSpec = tween(110)),
                 modifier = Modifier
                     .align(Alignment.TopCenter)
                     .padding(top = 24.dp)
@@ -505,8 +612,8 @@ fun VideoWatchScreen(
             // Controls overlay (when locked, show only Unlock pill on tap)
             AnimatedVisibility(
                 visible = showOverlay && controlsLocked && isFullscreenLandscape,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(animationSpec = tween(110)),
+                exit = fadeOut(animationSpec = tween(110)),
                 modifier = Modifier
                     .align(Alignment.CenterStart)
                     .padding(start = 24.dp)
@@ -542,8 +649,8 @@ fun VideoWatchScreen(
 
             AnimatedVisibility(
                 visible = showOverlay && !controlsLocked,
-                enter = fadeIn(),
-                exit = fadeOut(),
+                enter = fadeIn(animationSpec = tween(110)),
+                exit = fadeOut(animationSpec = tween(110)),
                 modifier = Modifier.fillMaxSize()
             ) {
                 Box(

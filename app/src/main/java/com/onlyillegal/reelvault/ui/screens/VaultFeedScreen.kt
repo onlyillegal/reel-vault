@@ -79,11 +79,13 @@ import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.media3.common.C
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.ui.AspectRatioFrameLayout
 import androidx.media3.ui.PlayerView
@@ -98,8 +100,10 @@ import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -152,10 +156,12 @@ fun VaultFeedScreen(
     val config = LocalGlassConfig.current
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
+    val view = LocalView.current
     val scope = rememberCoroutineScope()
 
     val firstFrameRendered by player.firstFrameRendered.collectAsState()
     val endedSignal by player.endedSignal.collectAsState()
+    val isExoPlaying by player.isPlaying.collectAsState()
 
     var isPaused by remember { mutableStateOf(false) }
     var isSpeed2x by remember { mutableStateOf(false) }
@@ -164,6 +170,7 @@ fun VaultFeedScreen(
 
     var positionMs by remember { mutableLongStateOf(0L) }
     var durationMs by remember { mutableLongStateOf(0L) }
+    var retrieverDurationMs by remember { mutableLongStateOf(0L) }
     var isScrubbing by remember { mutableStateOf(false) }
     var scrubFraction by remember { mutableFloatStateOf(0f) }
 
@@ -201,6 +208,32 @@ fun VaultFeedScreen(
         currentItem?.allMediaPaths()?.size ?: 0
     }
     val isCurrentSinglePhoto = currentItem?.mediaType == MediaType.PHOTO && currentSlideCount <= 1
+
+    val shouldKeepAwake = isActiveScreen && isExoPlaying && !isPaused
+    DisposableEffect(view, shouldKeepAwake) {
+        view.keepScreenOn = shouldKeepAwake
+        onDispose { view.keepScreenOn = false }
+    }
+
+    // Fallback duration via MediaMetadataRetriever if item metadata is missing
+    LaunchedEffect(currentItem?.id, currentItem?.localVideoPath, isCurrentVideo) {
+        retrieverDurationMs = 0L
+        val item = currentItem
+        if (isCurrentVideo && item != null && item.durationMs <= 0L) {
+            val probed = withContext(Dispatchers.IO) {
+                val retriever = MediaMetadataRetriever()
+                try {
+                    retriever.setDataSource(item.localVideoPath)
+                    retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+                } catch (_: Throwable) {
+                    0L
+                } finally {
+                    runCatching { retriever.release() }
+                }
+            }
+            retrieverDurationMs = probed
+        }
+    }
 
     // Auto-scroll advances infinitely when toggled ON; otherwise videos loop by default
     val videoEndedBaseline = remember(currentItem?.id, pagerState.currentPage, isActiveScreen, autoNext) {
@@ -242,12 +275,17 @@ fun VaultFeedScreen(
         }
     }
 
-    LaunchedEffect(currentItem?.id, isActiveScreen, isCurrentVideo) {
+    LaunchedEffect(currentItem?.id, isActiveScreen, isCurrentVideo, retrieverDurationMs) {
         while (isActiveScreen && currentItem != null && isCurrentVideo) {
             if (!isScrubbing) {
                 positionMs = player.exoPlayer.currentPosition.coerceAtLeast(0L)
                 val d = player.exoPlayer.duration
-                durationMs = if (d > 0L) d else currentItem.durationMs
+                durationMs = when {
+                    d != C.TIME_UNSET && d > 0L -> d
+                    currentItem.durationMs > 0L -> currentItem.durationMs
+                    retrieverDurationMs > 0L -> retrieverDurationMs
+                    else -> 0L
+                }
             }
             delay(100L)
         }

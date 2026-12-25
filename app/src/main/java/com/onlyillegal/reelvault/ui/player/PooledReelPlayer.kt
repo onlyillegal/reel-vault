@@ -10,6 +10,8 @@ import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -22,7 +24,13 @@ import java.io.File
 @OptIn(UnstableApi::class)
 class PooledReelPlayer(context: Context) {
 
+    private val extractorsFactory = DefaultExtractorsFactory()
+        .setConstantBitrateSeekingEnabled(true)
+
     val exoPlayer: ExoPlayer = ExoPlayer.Builder(context.applicationContext)
+        .setMediaSourceFactory(
+            DefaultMediaSourceFactory(context.applicationContext, extractorsFactory)
+        )
         .setAudioAttributes(
             AudioAttributes.Builder()
                 .setUsage(C.USAGE_MEDIA)

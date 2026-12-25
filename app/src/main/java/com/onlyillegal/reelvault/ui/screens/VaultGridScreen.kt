@@ -286,8 +286,9 @@ fun VaultGridScreen(
                 if (inSelectionMode) {
                     val activeGridItems = when (filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }) {
                         MediaFilter.SHORTS -> shortsOnly
+                        MediaFilter.VIDEOS -> videosOnly
                         MediaFilter.PHOTOS -> photosOnly
-                        else -> scopedItems
+                        MediaFilter.ALL -> scopedItems
                     }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         LiquidGlassSurface(
@@ -511,10 +512,22 @@ fun VaultGridScreen(
                                 ) { entry ->
                                     when (entry) {
                                         is HomeFeedEntry.LongVideo -> {
+                                            val id = entry.reel.id
                                             LongVideoFeedCard(
                                                 reel = entry.reel,
                                                 showBadges = showBadges,
-                                                onClick = { onOpenLongVideo(entry.reel) },
+                                                isSelected = id in selectedIds,
+                                                onClick = {
+                                                    if (inSelectionMode) {
+                                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                                    } else {
+                                                        onOpenLongVideo(entry.reel)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    selectedIds = selectedIds + id
+                                                },
                                                 onMenuClick = { menuReel = entry.reel }
                                             )
                                         }
@@ -522,14 +535,37 @@ fun VaultGridScreen(
                                             ShortsShelfBlock(
                                                 items = entry.items,
                                                 showBadges = showBadges,
-                                                onShortClick = onOpenShort
+                                                selectedIds = selectedIds,
+                                                onShortClick = { short ->
+                                                    if (inSelectionMode) {
+                                                        selectedIds = if (short.id in selectedIds) selectedIds - short.id else selectedIds + short.id
+                                                    } else {
+                                                        onOpenShort(short)
+                                                    }
+                                                },
+                                                onShortLongClick = { short ->
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    selectedIds = selectedIds + short.id
+                                                }
                                             )
                                         }
                                         is HomeFeedEntry.PhotoCard -> {
+                                            val id = entry.reel.id
                                             PhotoFeedCard(
                                                 reel = entry.reel,
                                                 showBadges = showBadges,
-                                                onClick = { onOpenPhoto(entry.reel) },
+                                                isSelected = id in selectedIds,
+                                                onClick = {
+                                                    if (inSelectionMode) {
+                                                        selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                                    } else {
+                                                        onOpenPhoto(entry.reel)
+                                                    }
+                                                },
+                                                onLongClick = {
+                                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                                    selectedIds = selectedIds + id
+                                                },
                                                 onMenuClick = { menuReel = entry.reel }
                                             )
                                         }
@@ -556,10 +592,22 @@ fun VaultGridScreen(
                                     items = videosOnly,
                                     key = { "vid_${it.id}" }
                                 ) { reel ->
+                                    val id = reel.id
                                     LongVideoFeedCard(
                                         reel = reel,
                                         showBadges = showBadges,
-                                        onClick = { onOpenLongVideo(reel) },
+                                        isSelected = id in selectedIds,
+                                        onClick = {
+                                            if (inSelectionMode) {
+                                                selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                                            } else {
+                                                onOpenLongVideo(reel)
+                                            }
+                                        },
+                                        onLongClick = {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            selectedIds = selectedIds + id
+                                        },
                                         onMenuClick = { menuReel = reel }
                                     )
                                 }
@@ -877,11 +925,14 @@ private fun EmptySectionPlaceholder(text: String) {
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun LongVideoFeedCard(
     reel: ReelEntity,
     showBadges: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onMenuClick: () -> Unit
 ) {
     val dateLabel = remember(reel.createdAt) { formatShortDate(reel.createdAt) }
@@ -893,7 +944,14 @@ private fun LongVideoFeedCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .then(
+                if (isSelected) Modifier.border(2.dp, Color.White.copy(alpha = 0.90f))
+                else Modifier
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
     ) {
         Box(
             modifier = Modifier
@@ -908,6 +966,28 @@ private fun LongVideoFeedCard(
                     contentScale = ContentScale.Crop,
                     modifier = Modifier.fillMaxSize()
                 )
+            }
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.42f))
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(10.dp)
+                        .size(24.dp)
+                        .background(VaultColors.TextPrimary, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Selected",
+                        tint = VaultColors.PitchBlack,
+                        modifier = Modifier.size(15.dp)
+                    )
+                }
             }
             if (showBadges && reel.durationMs > 0L) {
                 Box(
@@ -993,11 +1073,14 @@ private fun LongVideoFeedCard(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun ShortsShelfBlock(
     items: List<ReelEntity>,
     showBadges: Boolean,
-    onShortClick: (ReelEntity) -> Unit
+    selectedIds: Set<String>,
+    onShortClick: (ReelEntity) -> Unit,
+    onShortLongClick: (ReelEntity) -> Unit
 ) {
     Column(
         modifier = Modifier
@@ -1028,13 +1111,22 @@ private fun ShortsShelfBlock(
             ) {
                 rowItems.forEach { short ->
                     val previewPath = short.thumbPath.ifBlank { short.localVideoPath }
+                    val isSelected = short.id in selectedIds
                     Box(
                         modifier = Modifier
                             .weight(1f)
                             .aspectRatio(9f / 13f)
                             .clip(RoundedCornerShape(12.dp))
                             .background(Color(0xFF0E0E10))
-                            .clickable { onShortClick(short) }
+                            .then(
+                                if (isSelected) {
+                                    Modifier.border(2.dp, Color.White.copy(alpha = 0.90f), RoundedCornerShape(12.dp))
+                                } else Modifier
+                            )
+                            .combinedClickable(
+                                onClick = { onShortClick(short) },
+                                onLongClick = { onShortLongClick(short) }
+                            )
                     ) {
                         if (previewPath.isNotEmpty() && File(previewPath).exists()) {
                             AsyncImage(
@@ -1043,6 +1135,28 @@ private fun ShortsShelfBlock(
                                 contentScale = ContentScale.Crop,
                                 modifier = Modifier.fillMaxSize()
                             )
+                        }
+                        if (isSelected) {
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxSize()
+                                    .background(Color.Black.copy(alpha = 0.42f))
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(7.dp)
+                                    .size(22.dp)
+                                    .background(VaultColors.TextPrimary, CircleShape),
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Check,
+                                    contentDescription = "Selected",
+                                    tint = VaultColors.PitchBlack,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                            }
                         }
                         Box(
                             modifier = Modifier
@@ -1093,11 +1207,14 @@ private fun ShortsShelfBlock(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun PhotoFeedCard(
     reel: ReelEntity,
     showBadges: Boolean,
+    isSelected: Boolean,
     onClick: () -> Unit,
+    onLongClick: () -> Unit,
     onMenuClick: () -> Unit
 ) {
     val slides = remember(reel.id, reel.carouselPaths, reel.localVideoPath) { reel.allMediaPaths() }
@@ -1108,7 +1225,14 @@ private fun PhotoFeedCard(
     Column(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .then(
+                if (isSelected) Modifier.border(2.dp, Color.White.copy(alpha = 0.90f))
+                else Modifier
+            )
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
     ) {
         Box(
             modifier = Modifier
@@ -1142,6 +1266,29 @@ private fun PhotoFeedCard(
                         contentDescription = reel.title,
                         contentScale = ContentScale.Crop,
                         modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+
+            if (isSelected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color.Black.copy(alpha = 0.42f))
+                )
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.TopStart)
+                        .padding(10.dp)
+                        .size(24.dp)
+                        .background(VaultColors.TextPrimary, CircleShape),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "Selected",
+                        tint = VaultColors.PitchBlack,
+                        modifier = Modifier.size(15.dp)
                     )
                 }
             }

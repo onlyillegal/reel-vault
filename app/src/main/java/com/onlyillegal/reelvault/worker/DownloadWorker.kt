@@ -3,7 +3,9 @@ package com.onlyillegal.reelvault.worker
 import android.Manifest
 import android.app.NotificationChannel
 import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.Context
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.Build
@@ -12,6 +14,7 @@ import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
+import com.onlyillegal.reelvault.MainActivity
 import com.onlyillegal.reelvault.ReelVaultApp
 import com.onlyillegal.reelvault.data.db.DownloadStatus
 import com.onlyillegal.reelvault.data.db.MediaType
@@ -46,97 +49,105 @@ class DownloadWorker(
         ensureChannel()
         val progressNotifId = taskId.hashCode()
         val resultNotifId = progressNotifId xor 0x55AA
-        val activeTitle = if (isPrivate) "Downloading private item..." else "Downloading item..."
+        val activeTitle = when {
+            isPrivate -> "Downloading private item..."
+            category == VaultCategory.MUSIC -> "Downloading track..."
+            else -> "Downloading item..."
+        }
 
-        runCatching {
-            setForeground(
-                createForegroundInfo(
-                    notifId = progressNotifId,
-                    title = activeTitle,
-                    contentText = "Preparing...",
-                    progress = 0,
-                    indeterminate = true
+        try {
+            runCatching {
+                setForeground(
+                    createForegroundInfo(
+                        notifId = progressNotifId,
+                        title = activeTitle,
+                        contentText = "Preparing...",
+                        progress = 0,
+                        indeterminate = true,
+                        category = category
+                    )
                 )
+            }
+
+            taskDao.updateProgress(
+                id = taskId,
+                status = DownloadStatus.EXTRACTING,
+                progress = 0f,
+                etaSeconds = 0L,
+                title = if (isPrivate) "Private item" else "",
+                errorMessage = null,
+                errorLog = null
             )
-        }
 
-        taskDao.updateProgress(
-            id = taskId,
-            status = DownloadStatus.EXTRACTING,
-            progress = 0f,
-            etaSeconds = 0L,
-            title = if (isPrivate) "Private item" else "",
-            errorMessage = null,
-            errorLog = null
-        )
+            var lastDbUpdate = 0L
+            var lastNotifUpdate = 0L
 
-        var lastDbUpdate = 0L
-        var lastNotifUpdate = 0L
+            val tempCookieFile = if (settings.cookiesEnabled && app.secureCookieStore.hasCookies()) {
+                app.secureCookieStore.writeTempCookieCopy(storage.tempDir, taskId)
+            } else {
+                null
+            }
 
-        val tempCookieFile = if (settings.cookiesEnabled && app.secureCookieStore.hasCookies()) {
-            app.secureCookieStore.writeTempCookieCopy(storage.tempDir, taskId)
-        } else {
-            null
-        }
+            val result = try {
+                extractor.download(
+                    url = url,
+                    taskId = taskId,
+                    tempDir = storage.tempDir,
+                    cookiesFile = tempCookieFile,
+                    referer = referer,
+                    userAgent = userAgent,
+                    cookieHeaderOverride = cookieHeaderOverride,
+                    audioOnly = category == VaultCategory.MUSIC,
+                    onProgress = { progress, eta, statusLine ->
+                        val now = System.currentTimeMillis()
+                        val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
+                            statusLine.contains("Merging", ignoreCase = true) ||
+                            statusLine.contains("ffmpeg", ignoreCase = true) ||
+                            statusLine.contains("Muxing", ignoreCase = true) ||
+                            statusLine.contains("ExtractAudio", ignoreCase = true)
+                        val isExtracting = progress <= 0f && !isMuxing
+                        val pct = (progress * 100).toInt().coerceIn(0, 100)
 
-        val result = try {
-            extractor.download(
-                url = url,
-                taskId = taskId,
-                tempDir = storage.tempDir,
-                cookiesFile = tempCookieFile,
-                referer = referer,
-                userAgent = userAgent,
-                cookieHeaderOverride = cookieHeaderOverride,
-                audioOnly = category == VaultCategory.MUSIC,
-                onProgress = { progress, eta, statusLine ->
-                    val now = System.currentTimeMillis()
-                    val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
-                        statusLine.contains("Merging", ignoreCase = true) ||
-                        statusLine.contains("ffmpeg", ignoreCase = true) ||
-                        statusLine.contains("Muxing", ignoreCase = true) ||
-                        statusLine.contains("ExtractAudio", ignoreCase = true)
-                    val isExtracting = progress <= 0f && !isMuxing
-                    val pct = (progress * 100).toInt().coerceIn(0, 100)
+                        if (now - lastDbUpdate > 280L || progress >= 0.99f || isMuxing) {
+                            lastDbUpdate = now
+                            app.backgroundScopeLaunch {
+                                taskDao.updateProgress(
+                                    id = taskId,
+                                    status = if (progress > 0f) DownloadStatus.DOWNLOADING else DownloadStatus.EXTRACTING,
+                                    progress = progress,
+                                    etaSeconds = eta,
+                                    title = if (isPrivate) "Private item" else "",
+                                    errorMessage = null,
+                                    errorLog = null
+                                )
+                            }
+                        }
 
-                    if (now - lastDbUpdate > 280L || progress >= 0.99f || isMuxing) {
-                        lastDbUpdate = now
-                        app.backgroundScopeLaunch {
-                            taskDao.updateProgress(
-                                id = taskId,
-                                status = if (progress > 0f) DownloadStatus.DOWNLOADING else DownloadStatus.EXTRACTING,
-                                progress = progress,
-                                etaSeconds = eta,
-                                title = if (isPrivate) "Private item" else "",
-                                errorMessage = null,
-                                errorLog = null
+                        if (now - lastNotifUpdate > 550L || isMuxing || pct == 100) {
+                            lastNotifUpdate = now
+                            val text = when {
+                                isMuxing -> if (isPrivate) "Processing..." else "Processing audio/video..."
+                                isExtracting -> "Preparing..."
+                                eta > 0L -> "$pct% • ${eta}s left"
+                                else -> "$pct%"
+                            }
+                            postNotificationSafe(
+                                notifId = progressNotifId,
+                                notification = buildProgressNotification(
+                                    notifId = progressNotifId,
+                                    title = activeTitle,
+                                    contentText = text,
+                                    progress = pct,
+                                    indeterminate = isMuxing || isExtracting,
+                                    category = category
+                                )
                             )
                         }
                     }
-
-                    if (now - lastNotifUpdate > 550L || isMuxing || pct == 100) {
-                        lastNotifUpdate = now
-                        val text = when {
-                            isMuxing -> if (isPrivate) "Processing..." else "Processing audio/video..."
-                            isExtracting -> "Preparing..."
-                            eta > 0L -> "$pct% • ${eta}s left"
-                            else -> "$pct%"
-                        }
-                        postNotificationSafe(
-                            notifId = progressNotifId,
-                            notification = buildProgressNotification(
-                                title = activeTitle,
-                                contentText = text,
-                                progress = pct,
-                                indeterminate = isMuxing || isExtracting
-                            )
-                        )
-                    }
-                }
-            )
-        } finally {
-            runCatching { tempCookieFile?.delete() }
-        }
+                )
+            } finally {
+                runCatching { tempCookieFile?.delete() }
+            }
 
         return result.fold(
             onSuccess = { extracted ->
@@ -277,9 +288,16 @@ class DownloadWorker(
                     extracted.mediaFiles.size > 1 -> "Saved ${extracted.mediaFiles.size} photos to vault"
                     else -> extracted.title.take(64).ifBlank { "Saved to vault" }
                 }
+                cancelNotificationSafe(progressNotifId)
                 postNotificationSafe(
                     notifId = resultNotifId,
-                    notification = buildFinalNotification(doneTitle, doneText, isError = false)
+                    notification = buildFinalNotification(
+                        notifId = resultNotifId,
+                        title = doneTitle,
+                        contentText = doneText,
+                        isError = false,
+                        category = category
+                    )
                 )
                 Result.success()
             },
@@ -303,13 +321,23 @@ class DownloadWorker(
 
                 val failTitle = if (isPrivate) "Private download failed" else "Download failed"
                 val failText = if (isPrivate) "Tap app to retry or inspect log" else shortErr
+                cancelNotificationSafe(progressNotifId)
                 postNotificationSafe(
                     notifId = resultNotifId,
-                    notification = buildFinalNotification(failTitle, failText, isError = true)
+                    notification = buildFinalNotification(
+                        notifId = resultNotifId,
+                        title = failTitle,
+                        contentText = failText,
+                        isError = true,
+                        category = category
+                    )
                 )
                 Result.failure()
             }
         )
+        } finally {
+            cancelNotificationSafe(progressNotifId)
+        }
     }
 
     private fun moveFile(src: File, dst: File) {
@@ -340,14 +368,35 @@ class DownloadWorker(
         }
     }
 
+    private fun cancelNotificationSafe(notifId: Int) {
+        runCatching {
+            val nm = applicationContext.getSystemService(NotificationManager::class.java)
+            nm.cancel(notifId)
+        }
+    }
+
+    private fun buildOpenTabPendingIntent(notifId: Int, category: VaultCategory): PendingIntent {
+        val intent = Intent(applicationContext, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_CLEAR_TOP
+            putExtra(EXTRA_OPEN_TAB, category.name)
+        }
+        return PendingIntent.getActivity(
+            applicationContext,
+            (category.name + "_" + notifId).hashCode(),
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun createForegroundInfo(
         notifId: Int,
         title: String,
         contentText: String,
         progress: Int,
-        indeterminate: Boolean
+        indeterminate: Boolean,
+        category: VaultCategory
     ): ForegroundInfo {
-        val notification = buildProgressNotification(title, contentText, progress, indeterminate)
+        val notification = buildProgressNotification(notifId, title, contentText, progress, indeterminate, category)
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             ForegroundInfo(
                 notifId,
@@ -360,14 +409,17 @@ class DownloadWorker(
     }
 
     private fun buildProgressNotification(
+        notifId: Int,
         title: String,
         contentText: String,
         progress: Int,
-        indeterminate: Boolean
+        indeterminate: Boolean,
+        category: VaultCategory
     ) = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
         .setSmallIcon(android.R.drawable.stat_sys_download)
         .setContentTitle(title)
         .setContentText(contentText)
+        .setContentIntent(buildOpenTabPendingIntent(notifId, category))
         .setProgress(100, progress, indeterminate)
         .setOngoing(true)
         .setOnlyAlertOnce(true)
@@ -377,9 +429,11 @@ class DownloadWorker(
         .build()
 
     private fun buildFinalNotification(
+        notifId: Int,
         title: String,
         contentText: String,
-        isError: Boolean
+        isError: Boolean,
+        category: VaultCategory
     ) = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
         .setSmallIcon(
             if (isError) android.R.drawable.stat_notify_error
@@ -387,6 +441,7 @@ class DownloadWorker(
         )
         .setContentTitle(title)
         .setContentText(contentText)
+        .setContentIntent(buildOpenTabPendingIntent(notifId, category))
         .setAutoCancel(true)
         .setOngoing(false)
         .setSilent(true)
@@ -417,6 +472,7 @@ class DownloadWorker(
         const val KEY_REFERER = "referer"
         const val KEY_USER_AGENT = "user_agent"
         const val KEY_COOKIE_HEADER = "cookie_header"
+        const val EXTRA_OPEN_TAB = "extra_open_tab"
         const val CHANNEL_ID = "reel_vault_downloads"
     }
 }

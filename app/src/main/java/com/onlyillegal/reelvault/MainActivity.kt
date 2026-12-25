@@ -81,6 +81,7 @@ import com.onlyillegal.reelvault.ui.screens.circularStartPage
 import com.onlyillegal.reelvault.ui.screens.circularVirtualPageCount
 import com.onlyillegal.reelvault.ui.theme.ReelVaultTheme
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import com.onlyillegal.reelvault.worker.DownloadWorker
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -99,10 +100,25 @@ class MainActivity : FragmentActivity() {
 
     private lateinit var pooledPlayer: PooledReelPlayer
     private lateinit var musicController: MusicPlayerController
+    private var pendingOpenTabName = mutableStateOf<String?>(null)
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        intent.getStringExtra(DownloadWorker.EXTRA_OPEN_TAB)?.let { tabName ->
+            pendingOpenTabName.value = tabName
+            intent.removeExtra(DownloadWorker.EXTRA_OPEN_TAB)
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+
+        intent?.getStringExtra(DownloadWorker.EXTRA_OPEN_TAB)?.let { tabName ->
+            pendingOpenTabName.value = tabName
+            intent?.removeExtra(DownloadWorker.EXTRA_OPEN_TAB)
+        }
 
         val app = application as ReelVaultApp
         val reelDao = app.database.reelDao()
@@ -193,7 +209,7 @@ class MainActivity : FragmentActivity() {
                             notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
                         }
                     }
-                    if (!appliedInitialTab) {
+                    if (!appliedInitialTab && pendingOpenTabName.value == null) {
                         val initial = prefs.settingsFlow.first()
                         activeTab = if (initial.defaultLaunchTab == "ADD") VaultTab.ADD else VaultTab.SFW
                         appliedInitialTab = true
@@ -524,6 +540,30 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+                // Route notification taps carrying extra_open_tab (SFW, MUSIC, or biometric-gated NSFW)
+                val pendingTab by pendingOpenTabName
+                LaunchedEffect(pendingTab) {
+                    val target = pendingTab ?: return@LaunchedEffect
+                    pendingOpenTabName.value = null
+                    appliedInitialTab = true
+                    isFullscreen = false
+                    isLandscapeFullscreen = false
+                    showInAppBrowser = false
+                    showNowPlaying = false
+                    when (target) {
+                        VaultCategory.SFW.name -> {
+                            activeTab = VaultTab.SFW
+                            sfwViewMode = SectionViewMode.Grid
+                        }
+                        VaultCategory.MUSIC.name -> {
+                            activeTab = VaultTab.MUSIC
+                        }
+                        VaultCategory.NSFW.name -> {
+                            enterLockedAfterGate()
+                        }
+                    }
+                }
+
                 // Pause video playback whenever not inside an active All/Short/Watch viewer
                 val inVideoViewer = (activeTab == VaultTab.SFW &&
                     (sfwViewMode is SectionViewMode.AllViewer ||
@@ -599,6 +639,7 @@ class MainActivity : FragmentActivity() {
                                         pooledPlayer.pause()
                                         musicController.playQueue(queue, startIndex = 0, shuffle = true)
                                     },
+                                    onToggleFavorite = ::toggleFavorite,
                                     onDeleteTrack = ::deleteItem,
                                     onCopyLink = ::showToast
                                 )
