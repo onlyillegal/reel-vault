@@ -28,7 +28,7 @@ data class VaultSettings(
     val dockOpacity: Float = 0.85f,
     val dockWidthPercent: Int = 80, // 72, 80, 90
     // Navigation & Grid
-    val defaultLaunchTab: String = "ADD", // ADD or SFW (never NSFW)
+    val defaultLaunchTab: String = "SFW", // SFW (Main Vault) or ADD (never NSFW)
     val gridColumns: Int = 3, // 2, 3, 4
     val showGridBadges: Boolean = true,
     // Playback & Gestures
@@ -88,8 +88,8 @@ class VaultPreferences(private val context: Context) {
             dockWidthPercent = (prefs[Keys.DOCK_WIDTH_PERCENT] ?: 80).coerceIn(72, 92),
 
             defaultLaunchTab = when (prefs[Keys.DEFAULT_LAUNCH_TAB]) {
-                "SFW" -> "SFW"
-                else -> "ADD"
+                "ADD" -> "ADD"
+                else -> "SFW"
             },
             gridColumns = (prefs[Keys.GRID_COLUMNS] ?: 3).coerceIn(2, 4),
             showGridBadges = prefs[Keys.SHOW_GRID_BADGES] ?: true,
@@ -119,7 +119,7 @@ class VaultPreferences(private val context: Context) {
     suspend fun setDockWidthPercent(pct: Int) = edit { it[Keys.DOCK_WIDTH_PERCENT] = pct.coerceIn(72, 92) }
 
     suspend fun setDefaultLaunchTab(tab: String) = edit {
-        it[Keys.DEFAULT_LAUNCH_TAB] = if (tab == "SFW") "SFW" else "ADD"
+        it[Keys.DEFAULT_LAUNCH_TAB] = if (tab == "ADD") "ADD" else "SFW"
     }
     suspend fun setGridColumns(cols: Int) = edit { it[Keys.GRID_COLUMNS] = cols.coerceIn(2, 4) }
     suspend fun setShowGridBadges(show: Boolean) = edit { it[Keys.SHOW_GRID_BADGES] = show }

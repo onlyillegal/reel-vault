@@ -2,6 +2,7 @@ package com.onlyillegal.reelvault
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -17,12 +18,20 @@ import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.background
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.MusicNote
+import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.CompositionLocalProvider
@@ -64,19 +73,23 @@ import com.onlyillegal.reelvault.ui.screens.PhotoViewerScreen
 import com.onlyillegal.reelvault.ui.screens.SettingsScreen
 import com.onlyillegal.reelvault.ui.screens.VaultFeedScreen
 import com.onlyillegal.reelvault.ui.screens.VaultGridScreen
+import com.onlyillegal.reelvault.ui.screens.VideoWatchScreen
 import com.onlyillegal.reelvault.ui.screens.WebViewCookieActivity
 import com.onlyillegal.reelvault.ui.screens.circularStartPage
 import com.onlyillegal.reelvault.ui.screens.circularVirtualPageCount
 import com.onlyillegal.reelvault.ui.theme.ReelVaultTheme
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
+import java.io.File
 
 private sealed interface SectionViewMode {
     data object Grid : SectionViewMode
     data class AllViewer(val startId: String) : SectionViewMode
     data class VideoViewer(val startId: String) : SectionViewMode
+    data class WatchVideo(val startId: String) : SectionViewMode
     data class PhotoViewer(val startId: String) : SectionViewMode
 }
 
@@ -104,16 +117,43 @@ class MainActivity : FragmentActivity() {
 
                 val sfwAll by reelDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
                 val nsfwAll by reelDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
+                val musicAll by reelDao.observeByCategory(VaultCategory.MUSIC).collectAsState(emptyList())
                 val downloadTasks by taskDao.observeActiveAndFailed().collectAsState(emptyList())
                 val settings by prefs.settingsFlow.collectAsState(VaultSettings())
 
-                val sfwVideos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.VIDEO } }
+                val sfwShorts = remember(sfwAll) { sfwAll.filter { it.isShortVideo } }
+                val sfwLongVideos = remember(sfwAll) { sfwAll.filter { it.isLongVideo } }
                 val sfwPhotos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.PHOTO } }
-                val nsfwVideos = remember(nsfwAll) { nsfwAll.filter { it.mediaType == MediaType.VIDEO } }
+                val nsfwShorts = remember(nsfwAll) { nsfwAll.filter { it.isShortVideo } }
+                val nsfwLongVideos = remember(nsfwAll) { nsfwAll.filter { it.isLongVideo } }
                 val nsfwPhotos = remember(nsfwAll) { nsfwAll.filter { it.mediaType == MediaType.PHOTO } }
 
-                // Cold launch defaults to ADD (or SFW if user explicitly customized in Settings — never NSFW)
-                var activeTab by remember { mutableStateOf(VaultTab.ADD) }
+                // Lazily backfill width/height for older saved videos where dimensions are missing
+                val attemptedDimensionIds = remember { mutableSetOf<String>() }
+                LaunchedEffect(sfwAll, nsfwAll) {
+                    val pending = (sfwAll + nsfwAll).filter { item ->
+                        item.mediaType == MediaType.VIDEO &&
+                            (item.width == 0 || item.height == 0) &&
+                            item.id !in attemptedDimensionIds
+                    }
+                    if (pending.isNotEmpty()) {
+                        pending.forEach { attemptedDimensionIds.add(it.id) }
+                        scope.launch(Dispatchers.IO) {
+                            pending.forEach { item ->
+                                val f = File(item.localVideoPath)
+                                if (f.exists()) {
+                                    val (w, h) = storage.readVideoDimensions(f)
+                                    if (w > 0 && h > 0) {
+                                        reelDao.updateDimensions(item.id, w, h)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Cold launch defaults to Main Vault (VaultTab.SFW, never Private)
+                var activeTab by remember { mutableStateOf(VaultTab.SFW) }
                 var appliedInitialTab by remember { mutableStateOf(false) }
 
                 val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -133,17 +173,18 @@ class MainActivity : FragmentActivity() {
                     }
                     if (!appliedInitialTab) {
                         val initial = prefs.settingsFlow.first()
-                        activeTab = if (initial.defaultLaunchTab == "SFW") VaultTab.SFW else VaultTab.ADD
+                        activeTab = if (initial.defaultLaunchTab == "ADD") VaultTab.ADD else VaultTab.SFW
                         appliedInitialTab = true
                     }
                 }
 
-                // Grid-first navigation modes for SFW & Locked sections
+                // Grid/Home-first navigation modes for Main Vault & Private sections
                 var sfwViewMode by remember { mutableStateOf<SectionViewMode>(SectionViewMode.Grid) }
                 var nsfwViewMode by remember { mutableStateOf<SectionViewMode>(SectionViewMode.Grid) }
                 var sfwFilter by remember { mutableStateOf(MediaFilter.ALL) }
                 var nsfwFilter by remember { mutableStateOf(MediaFilter.ALL) }
                 var isFullscreen by remember { mutableStateOf(false) }
+                var isLandscapeFullscreen by remember { mutableStateOf(false) }
 
                 // Locked section gate state
                 var isNsfwUnlocked by remember { mutableStateOf(false) }
@@ -162,7 +203,7 @@ class MainActivity : FragmentActivity() {
                 var isMuted by remember { mutableStateOf(settings.startMuted) }
                 var toastMessage by remember { mutableStateOf<String?>(null) }
 
-                // Independent circular pagers for unified All feeds and Videos-only feeds
+                // Independent circular pagers for unified All feeds and Shorts-only feeds
                 val sfwAllPagerState = rememberPagerState(
                     initialPage = circularStartPage(0, sfwAll.size),
                     pageCount = { circularVirtualPageCount(sfwAll.size) }
@@ -172,12 +213,12 @@ class MainActivity : FragmentActivity() {
                     pageCount = { circularVirtualPageCount(nsfwAll.size) }
                 )
                 val sfwPagerState = rememberPagerState(
-                    initialPage = circularStartPage(0, sfwVideos.size),
-                    pageCount = { circularVirtualPageCount(sfwVideos.size) }
+                    initialPage = circularStartPage(0, sfwShorts.size),
+                    pageCount = { circularVirtualPageCount(sfwShorts.size) }
                 )
                 val nsfwPagerState = rememberPagerState(
-                    initialPage = circularStartPage(0, nsfwVideos.size),
-                    pageCount = { circularVirtualPageCount(nsfwVideos.size) }
+                    initialPage = circularStartPage(0, nsfwShorts.size),
+                    pageCount = { circularVirtualPageCount(nsfwShorts.size) }
                 )
 
                 LaunchedEffect(sfwAll.size) {
@@ -190,13 +231,13 @@ class MainActivity : FragmentActivity() {
                         nsfwAllPagerState.scrollToPage(0)
                     }
                 }
-                LaunchedEffect(sfwVideos.size) {
-                    if (sfwVideos.size <= 1 && sfwPagerState.currentPage != 0) {
+                LaunchedEffect(sfwShorts.size) {
+                    if (sfwShorts.size <= 1 && sfwPagerState.currentPage != 0) {
                         sfwPagerState.scrollToPage(0)
                     }
                 }
-                LaunchedEffect(nsfwVideos.size) {
-                    if (nsfwVideos.size <= 1 && nsfwPagerState.currentPage != 0) {
+                LaunchedEffect(nsfwShorts.size) {
+                    if (nsfwShorts.size <= 1 && nsfwPagerState.currentPage != 0) {
                         nsfwPagerState.scrollToPage(0)
                     }
                 }
@@ -205,15 +246,26 @@ class MainActivity : FragmentActivity() {
                     isMuted = settings.startMuted
                 }
 
-                // Toggle system bars cleanly when entering/exiting Full-Screen viewer mode
+                // Track viewer & watch-screen modes
+                val inWatchVideo = (activeTab == VaultTab.SFW && sfwViewMode is SectionViewMode.WatchVideo) ||
+                    (activeTab == VaultTab.NSFW && isNsfwUnlocked && nsfwViewMode is SectionViewMode.WatchVideo)
                 val inAnyViewer = (activeTab == VaultTab.SFW && sfwViewMode !is SectionViewMode.Grid) ||
                     (activeTab == VaultTab.NSFW && isNsfwUnlocked && nsfwViewMode !is SectionViewMode.Grid)
-                LaunchedEffect(inAnyViewer) {
+
+                LaunchedEffect(inAnyViewer, inWatchVideo) {
                     if (!inAnyViewer && isFullscreen) isFullscreen = false
+                    if (!inWatchVideo && isLandscapeFullscreen) isLandscapeFullscreen = false
                 }
-                LaunchedEffect(isFullscreen) {
+
+                // Toggle orientation & immersive sticky system bars cleanly for fullscreen landscape
+                LaunchedEffect(isFullscreen, isLandscapeFullscreen) {
+                    requestedOrientation = if (isLandscapeFullscreen) {
+                        ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                    } else {
+                        ActivityInfo.SCREEN_ORIENTATION_PORTRAIT
+                    }
                     val controller = WindowCompat.getInsetsController(window, window.decorView)
-                    if (isFullscreen) {
+                    if (isFullscreen || isLandscapeFullscreen) {
                         controller.systemBarsBehavior =
                             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
                         controller.hide(WindowInsetsCompat.Type.systemBars())
@@ -222,9 +274,10 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Handle system Back cleanly inside video/photo viewers -> return to grid first
-                BackHandler(enabled = inAnyViewer) {
+                // Handle system Back cleanly inside non-WatchVideo viewers -> return to home/grid
+                BackHandler(enabled = inAnyViewer && !inWatchVideo) {
                     isFullscreen = false
+                    isLandscapeFullscreen = false
                     if (activeTab == VaultTab.SFW) sfwViewMode = SectionViewMode.Grid
                     if (activeTab == VaultTab.NSFW) nsfwViewMode = SectionViewMode.Grid
                 }
@@ -254,8 +307,9 @@ class MainActivity : FragmentActivity() {
                                     isNsfwUnlocked = false
                                     nsfwViewMode = SectionViewMode.Grid
                                     isFullscreen = false
+                                    isLandscapeFullscreen = false
                                     if (activeTab == VaultTab.NSFW) {
-                                        activeTab = VaultTab.ADD
+                                        activeTab = VaultTab.SFW
                                     }
                                 }
                             }
@@ -434,11 +488,21 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
-                // Pause video playback whenever not inside an active All/Video viewer
+                fun toggleFavorite(entity: ReelEntity) {
+                    scope.launch {
+                        reelDao.setFavorite(entity.id, !entity.isFavorite)
+                    }
+                }
+
+                // Pause video playback whenever not inside an active All/Short/Watch viewer
                 val inVideoViewer = (activeTab == VaultTab.SFW &&
-                    (sfwViewMode is SectionViewMode.AllViewer || sfwViewMode is SectionViewMode.VideoViewer)) ||
+                    (sfwViewMode is SectionViewMode.AllViewer ||
+                        sfwViewMode is SectionViewMode.VideoViewer ||
+                        sfwViewMode is SectionViewMode.WatchVideo)) ||
                     (activeTab == VaultTab.NSFW && isNsfwUnlocked &&
-                        (nsfwViewMode is SectionViewMode.AllViewer || nsfwViewMode is SectionViewMode.VideoViewer))
+                        (nsfwViewMode is SectionViewMode.AllViewer ||
+                            nsfwViewMode is SectionViewMode.VideoViewer ||
+                            nsfwViewMode is SectionViewMode.WatchVideo))
                 LaunchedEffect(inVideoViewer) {
                     if (!inVideoViewer) pooledPlayer.pause()
                 }
@@ -487,6 +551,37 @@ class MainActivity : FragmentActivity() {
                                 )
                             }
 
+                            VaultTab.MUSIC -> {
+                                Box(
+                                    modifier = Modifier
+                                        .fillMaxSize()
+                                        .background(glassConfig.canvasColor),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Column(
+                                        horizontalAlignment = Alignment.CenterHorizontally,
+                                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.MusicNote,
+                                            contentDescription = null,
+                                            tint = VaultColors.TextSecondary,
+                                            modifier = Modifier.size(40.dp)
+                                        )
+                                        Text(
+                                            text = "Music library — coming in Phase 4",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = VaultColors.TextPrimary
+                                        )
+                                        Text(
+                                            text = if (musicAll.size == 1) "1 track" else "${musicAll.size} tracks",
+                                            style = MaterialTheme.typography.bodySmall,
+                                            color = VaultColors.TextSecondary
+                                        )
+                                    }
+                                }
+                            }
+
                             VaultTab.SFW -> {
                                 when (val mode = sfwViewMode) {
                                     is SectionViewMode.Grid -> {
@@ -497,24 +592,28 @@ class MainActivity : FragmentActivity() {
                                             showBadges = settings.showGridBadges,
                                             activeFilter = sfwFilter,
                                             onFilterChange = { sfwFilter = it },
-                                            onOpenItem = { item ->
+                                            onOpenShort = { item ->
                                                 isFullscreen = false
-                                                when (sfwFilter) {
-                                                    MediaFilter.ALL -> {
-                                                        val idx = sfwAll.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                        sfwViewMode = SectionViewMode.AllViewer(item.id)
-                                                        scope.launch { sfwAllPagerState.scrollToPage(circularStartPage(idx, sfwAll.size)) }
-                                                    }
-                                                    MediaFilter.VIDEOS -> {
-                                                        val idx = sfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                        sfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                        scope.launch { sfwPagerState.scrollToPage(circularStartPage(idx, sfwVideos.size)) }
-                                                    }
-                                                    MediaFilter.PHOTOS -> {
-                                                        sfwViewMode = SectionViewMode.PhotoViewer(item.id)
-                                                    }
-                                                }
+                                                isLandscapeFullscreen = false
+                                                val idx = sfwShorts.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                sfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                scope.launch { sfwPagerState.scrollToPage(circularStartPage(idx, sfwShorts.size)) }
                                             },
+                                            onOpenLongVideo = { item ->
+                                                isFullscreen = false
+                                                isLandscapeFullscreen = false
+                                                sfwViewMode = SectionViewMode.WatchVideo(item.id)
+                                            },
+                                            onOpenPhoto = { item ->
+                                                isFullscreen = false
+                                                isLandscapeFullscreen = false
+                                                sfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                            },
+                                            onToggleFavorite = ::toggleFavorite,
+                                            onSaveToGallery = ::saveItemToGallery,
+                                            onMoveCategory = ::moveItemCategory,
+                                            onDelete = ::deleteItem,
+                                            onCopyLink = ::showToast,
                                             onBatchSaveToGallery = ::batchSaveToGallery,
                                             onBatchMoveCategory = ::batchMoveCategory,
                                             onBatchDelete = ::batchDelete,
@@ -555,7 +654,7 @@ class MainActivity : FragmentActivity() {
                                     is SectionViewMode.VideoViewer -> {
                                         VaultFeedScreen(
                                             category = VaultCategory.SFW,
-                                            reels = sfwVideos,
+                                            reels = sfwShorts,
                                             pagerState = sfwPagerState,
                                             player = pooledPlayer,
                                             isMuted = isMuted,
@@ -578,6 +677,35 @@ class MainActivity : FragmentActivity() {
                                                 }
                                             },
                                             onCopyLink = ::showToast,
+                                            onNsfwExportConfirmChange = {}
+                                        )
+                                    }
+
+                                    is SectionViewMode.WatchVideo -> {
+                                        VideoWatchScreen(
+                                            category = VaultCategory.SFW,
+                                            videos = sfwLongVideos,
+                                            initialVideoId = mode.startId,
+                                            player = pooledPlayer,
+                                            isMuted = isMuted,
+                                            isFullscreenLandscape = isLandscapeFullscreen,
+                                            onFullscreenChange = { isLandscapeFullscreen = it },
+                                            onBack = {
+                                                isLandscapeFullscreen = false
+                                                sfwViewMode = SectionViewMode.Grid
+                                            },
+                                            onSavePosition = { id, posMs ->
+                                                scope.launch { reelDao.updateLastPosition(id, posMs) }
+                                            },
+                                            onSaveToGallery = ::saveItemToGallery,
+                                            onMoveCategory = ::moveItemCategory,
+                                            onDelete = ::deleteItem,
+                                            onCopyLink = ::showToast,
+                                            onMarkWatched = { reel ->
+                                                if (!reel.isWatched) {
+                                                    scope.launch { reelDao.markWatched(reel.id) }
+                                                }
+                                            },
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -615,24 +743,28 @@ class MainActivity : FragmentActivity() {
                                                 showBadges = settings.showGridBadges,
                                                 activeFilter = nsfwFilter,
                                                 onFilterChange = { nsfwFilter = it },
-                                                onOpenItem = { item ->
+                                                onOpenShort = { item ->
                                                     isFullscreen = false
-                                                    when (nsfwFilter) {
-                                                        MediaFilter.ALL -> {
-                                                            val idx = nsfwAll.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                            nsfwViewMode = SectionViewMode.AllViewer(item.id)
-                                                            scope.launch { nsfwAllPagerState.scrollToPage(circularStartPage(idx, nsfwAll.size)) }
-                                                        }
-                                                        MediaFilter.VIDEOS -> {
-                                                            val idx = nsfwVideos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
-                                                            nsfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                            scope.launch { nsfwPagerState.scrollToPage(circularStartPage(idx, nsfwVideos.size)) }
-                                                        }
-                                                        MediaFilter.PHOTOS -> {
-                                                            nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
-                                                        }
-                                                    }
+                                                    isLandscapeFullscreen = false
+                                                    val idx = nsfwShorts.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                    nsfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                    scope.launch { nsfwPagerState.scrollToPage(circularStartPage(idx, nsfwShorts.size)) }
                                                 },
+                                                onOpenLongVideo = { item ->
+                                                    isFullscreen = false
+                                                    isLandscapeFullscreen = false
+                                                    nsfwViewMode = SectionViewMode.WatchVideo(item.id)
+                                                },
+                                                onOpenPhoto = { item ->
+                                                    isFullscreen = false
+                                                    isLandscapeFullscreen = false
+                                                    nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                },
+                                                onToggleFavorite = ::toggleFavorite,
+                                                onSaveToGallery = ::saveItemToGallery,
+                                                onMoveCategory = ::moveItemCategory,
+                                                onDelete = ::deleteItem,
+                                                onCopyLink = ::showToast,
                                                 onBatchSaveToGallery = ::batchSaveToGallery,
                                                 onBatchMoveCategory = ::batchMoveCategory,
                                                 onBatchDelete = ::batchDelete,
@@ -673,7 +805,7 @@ class MainActivity : FragmentActivity() {
                                         is SectionViewMode.VideoViewer -> {
                                             VaultFeedScreen(
                                                 category = VaultCategory.NSFW,
-                                                reels = nsfwVideos,
+                                                reels = nsfwShorts,
                                                 pagerState = nsfwPagerState,
                                                 player = pooledPlayer,
                                                 isMuted = isMuted,
@@ -696,6 +828,35 @@ class MainActivity : FragmentActivity() {
                                                     }
                                                 },
                                                 onCopyLink = ::showToast,
+                                                onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
+                                            )
+                                        }
+
+                                        is SectionViewMode.WatchVideo -> {
+                                            VideoWatchScreen(
+                                                category = VaultCategory.NSFW,
+                                                videos = nsfwLongVideos,
+                                                initialVideoId = mode.startId,
+                                                player = pooledPlayer,
+                                                isMuted = isMuted,
+                                                isFullscreenLandscape = isLandscapeFullscreen,
+                                                onFullscreenChange = { isLandscapeFullscreen = it },
+                                                onBack = {
+                                                    isLandscapeFullscreen = false
+                                                    nsfwViewMode = SectionViewMode.Grid
+                                                },
+                                                onSavePosition = { id, posMs ->
+                                                    scope.launch { reelDao.updateLastPosition(id, posMs) }
+                                                },
+                                                onSaveToGallery = ::saveItemToGallery,
+                                                onMoveCategory = ::moveItemCategory,
+                                                onDelete = ::deleteItem,
+                                                onCopyLink = ::showToast,
+                                                onMarkWatched = { reel ->
+                                                    if (!reel.isWatched) {
+                                                        scope.launch { reelDao.markWatched(reel.id) }
+                                                    }
+                                                },
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -822,9 +983,9 @@ class MainActivity : FragmentActivity() {
                             }
                         }
 
-                        // Floating 4-icon Liquid Glass Dock (~80% width, hidden in Full-Screen viewer mode)
+                        // Floating 5-icon Liquid Glass Dock (hidden in Full-Screen viewer / WatchVideo modes)
                         AnimatedVisibility(
-                            visible = !isFullscreen,
+                            visible = !isFullscreen && !isLandscapeFullscreen && !inWatchVideo,
                             enter = fadeIn(),
                             exit = fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter)
@@ -833,11 +994,13 @@ class MainActivity : FragmentActivity() {
                                 activeTab = activeTab,
                                 onSelectTab = { tab ->
                                     isFullscreen = false
+                                    isLandscapeFullscreen = false
                                     when (tab) {
                                         VaultTab.SFW -> {
                                             activeTab = VaultTab.SFW
                                             sfwViewMode = SectionViewMode.Grid
                                         }
+                                        VaultTab.MUSIC -> activeTab = VaultTab.MUSIC
                                         VaultTab.ADD -> activeTab = VaultTab.ADD
                                         VaultTab.NSFW -> {
                                             if (activeTab == VaultTab.NSFW && isNsfwUnlocked) {

@@ -8,6 +8,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -23,27 +24,42 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
+import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Favorite
+import androidx.compose.material.icons.rounded.FavoriteBorder
+import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Text
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -55,11 +71,17 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
@@ -76,12 +98,44 @@ import com.onlyillegal.reelvault.ui.theme.VaultColors
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+private enum class PlatformFilter(val label: String) {
+    ALL("All"),
+    IG("IG"),
+    REDDIT("Reddit"),
+    YT("YT")
+}
+
+private sealed interface HomeFeedEntry {
+    val key: String
+
+    data class LongVideo(val reel: ReelEntity) : HomeFeedEntry {
+        override val key: String = "video_${reel.id}"
+    }
+
+    data class ShortsShelf(val index: Int, val items: List<ReelEntity>) : HomeFeedEntry {
+        override val key: String = "shorts_shelf_${index}_${items.firstOrNull()?.id.orEmpty()}"
+    }
+
+    data class PhotoCard(val reel: ReelEntity) : HomeFeedEntry {
+        override val key: String = "photo_${reel.id}"
+    }
+}
 
 /**
- * Bottom-anchored media grid (reverseLayout = true so newest items appear at the bottom,
- * scrolling upward for older items) with in-vault horizontal swiping between All / Videos / Photos.
+ * YouTube-style Vault Home & per-vault section browser:
+ * - Isolated strictly inside the active vault (SFW or unlocked Private; no Music mixed in)
+ * - Filter chips: All · Shorts · Videos · Photos (synced with HorizontalPager)
+ * - Compact search bar, platform filter chips (All / IG / Reddit / YT), and Favorites toggle
+ * - All tab: interleaved full-width 16:9 long videos, 2x2 Shorts shelves, and swipeable Photo/Carousel cards
+ * - Shorts & Photos tabs: clean bottom-anchored grids with multi-select support
+ * - Videos tab: full-width 16:9 horizontal video cards opening VideoWatchScreen
  */
 @OptIn(ExperimentalFoundationApi::class)
+@kotlin.OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun VaultGridScreen(
     category: VaultCategory,
@@ -90,7 +144,14 @@ fun VaultGridScreen(
     showBadges: Boolean,
     activeFilter: MediaFilter,
     onFilterChange: (MediaFilter) -> Unit,
-    onOpenItem: (ReelEntity) -> Unit,
+    onOpenShort: (ReelEntity) -> Unit,
+    onOpenLongVideo: (ReelEntity) -> Unit,
+    onOpenPhoto: (ReelEntity) -> Unit,
+    onToggleFavorite: (ReelEntity) -> Unit,
+    onSaveToGallery: (ReelEntity) -> Unit,
+    onMoveCategory: (ReelEntity) -> Unit,
+    onDelete: (ReelEntity) -> Unit,
+    onCopyLink: (String) -> Unit,
     onBatchSaveToGallery: (List<ReelEntity>) -> Unit,
     onBatchMoveCategory: (List<ReelEntity>) -> Unit,
     onBatchDelete: (List<ReelEntity>) -> Unit,
@@ -99,17 +160,28 @@ fun VaultGridScreen(
 ) {
     val config = LocalGlassConfig.current
     val haptics = LocalHapticFeedback.current
+    val clipboard = LocalClipboardManager.current
     val scope = rememberCoroutineScope()
 
-    val filters = remember { listOf(MediaFilter.ALL, MediaFilter.VIDEOS, MediaFilter.PHOTOS) }
+    val filters = remember {
+        listOf(MediaFilter.ALL, MediaFilter.SHORTS, MediaFilter.VIDEOS, MediaFilter.PHOTOS)
+    }
     val initialPage = filters.indexOf(activeFilter).coerceAtLeast(0)
     val pagerState = rememberPagerState(initialPage = initialPage, pageCount = { filters.size })
+
+    var searchQuery by remember { mutableStateOf("") }
+    var platformFilter by remember { mutableStateOf(PlatformFilter.ALL) }
+    var favoritesOnly by remember { mutableStateOf(false) }
 
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
     var showBatchExportConfirm by remember { mutableStateOf(false) }
 
-    // Keep chip filter synced with horizontal pager swiping strictly within this vault
+    var menuReel by remember { mutableStateOf<ReelEntity?>(null) }
+    var infoReel by remember { mutableStateOf<ReelEntity?>(null) }
+    var deleteConfirmReel by remember { mutableStateOf<ReelEntity?>(null) }
+    var exportConfirmReel by remember { mutableStateOf<ReelEntity?>(null) }
+
     LaunchedEffect(pagerState.currentPage) {
         val currentFilter = filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }
         if (currentFilter != activeFilter) {
@@ -117,22 +189,62 @@ fun VaultGridScreen(
         }
     }
 
-    val videosOnly = remember(allItems) { allItems.filter { it.mediaType == MediaType.VIDEO } }
-    val photosOnly = remember(allItems) { allItems.filter { it.mediaType == MediaType.PHOTO } }
-    val currentPageItems = when (filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }) {
-        MediaFilter.ALL -> allItems
-        MediaFilter.VIDEOS -> videosOnly
-        MediaFilter.PHOTOS -> photosOnly
+    // Filter strictly within this vault (exclude any Audio/Music items)
+    val scopedItems = remember(allItems, searchQuery, platformFilter, favoritesOnly) {
+        val q = searchQuery.trim()
+        allItems.filter { item ->
+            if (item.mediaType == MediaType.AUDIO) return@filter false
+            if (favoritesOnly && !item.isFavorite) return@filter false
+            val matchesPlatform = when (platformFilter) {
+                PlatformFilter.ALL -> true
+                PlatformFilter.IG -> item.platform.equals("Instagram", true) ||
+                    item.sourceUrl.contains("instagram.com", true) ||
+                    item.sourceUrl.contains("instagr.am", true)
+                PlatformFilter.REDDIT -> item.platform.equals("Reddit", true) ||
+                    item.sourceUrl.contains("reddit.com", true) ||
+                    item.sourceUrl.contains("redd.it", true) ||
+                    item.sourceUrl.contains("redgifs.com", true)
+                PlatformFilter.YT -> item.platform.equals("YouTube", true) ||
+                    item.sourceUrl.contains("youtube.com", true) ||
+                    item.sourceUrl.contains("youtu.be", true)
+            }
+            if (!matchesPlatform) return@filter false
+            if (q.isEmpty()) true else {
+                item.title.contains(q, ignoreCase = true) ||
+                    item.platform.contains(q, ignoreCase = true) ||
+                    item.sourceUrl.contains(q, ignoreCase = true)
+            }
+        }
+    }
+
+    val shortsOnly = remember(scopedItems) { scopedItems.filter { it.isShortVideo } }
+    val videosOnly = remember(scopedItems) { scopedItems.filter { it.isLongVideo } }
+    val photosOnly = remember(scopedItems) { scopedItems.filter { it.mediaType == MediaType.PHOTO } }
+
+    val homeFeedEntries = remember(videosOnly, shortsOnly, photosOnly) {
+        buildHomeFeedEntries(
+            longVideos = videosOnly,
+            shorts = shortsOnly,
+            photos = photosOnly
+        )
+    }
+
+    val currentPageCount = when (filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }) {
+        MediaFilter.ALL -> scopedItems.size
+        MediaFilter.SHORTS -> shortsOnly.size
+        MediaFilter.VIDEOS -> videosOnly.size
+        MediaFilter.PHOTOS -> photosOnly.size
     }
 
     val inSelectionMode = selectedIds.isNotEmpty()
+    val exportDialogOpen = showBatchExportConfirm || exportConfirmReel != null
 
-    LaunchedEffect(showBatchExportConfirm) {
-        onNsfwExportConfirmChange(showBatchExportConfirm)
+    LaunchedEffect(exportDialogOpen) {
+        onNsfwExportConfirmChange(exportDialogOpen)
     }
 
-    val selectedItems = remember(selectedIds, allItems) {
-        allItems.filter { it.id in selectedIds }
+    val selectedItems = remember(selectedIds, scopedItems) {
+        scopedItems.filter { it.id in selectedIds }
     }
 
     Box(
@@ -146,7 +258,7 @@ fun VaultGridScreen(
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .padding(horizontal = 16.dp, vertical = 10.dp),
+                    .padding(horizontal = 16.dp, vertical = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
@@ -160,29 +272,40 @@ fun VaultGridScreen(
                     )
                     Spacer(modifier = Modifier.width(8.dp))
                     Text(
-                        text = if (inSelectionMode) "${selectedIds.size} selected" else "${currentPageItems.size}",
+                        text = if (inSelectionMode) {
+                            "${selectedIds.size} selected"
+                        } else if (category == VaultCategory.NSFW) {
+                            "Private · $currentPageCount"
+                        } else {
+                            "Vault · $currentPageCount"
+                        },
                         style = MaterialTheme.typography.titleMedium.copy(fontFeatureSettings = "tnum"),
                         color = VaultColors.TextPrimary
                     )
                 }
 
                 if (inSelectionMode) {
+                    val activeGridItems = when (filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }) {
+                        MediaFilter.SHORTS -> shortsOnly
+                        MediaFilter.PHOTOS -> photosOnly
+                        else -> scopedItems
+                    }
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         LiquidGlassSurface(
                             modifier = Modifier
                                 .height(34.dp)
                                 .clickable {
-                                    selectedIds = if (selectedIds.size == currentPageItems.size) {
+                                    selectedIds = if (selectedIds.size == activeGridItems.size) {
                                         emptySet()
                                     } else {
-                                        currentPageItems.map { it.id }.toSet()
+                                        activeGridItems.map { it.id }.toSet()
                                     }
                                 },
                             shape = RoundedCornerShape(17.dp),
                             fillColor = VaultColors.GlassFillSubtle
                         ) {
                             Text(
-                                text = if (selectedIds.size == currentPageItems.size) "None" else "All",
+                                text = if (selectedIds.size == activeGridItems.size) "None" else "All",
                                 style = MaterialTheme.typography.labelMedium,
                                 color = VaultColors.TextPrimary,
                                 modifier = Modifier.padding(horizontal = 12.dp)
@@ -204,31 +327,151 @@ fun VaultGridScreen(
                 }
             }
 
-            // In-vault filter chips synced with HorizontalPager (All / Videos / Photos)
-            Row(
+            // Compact Search Bar
+            LiquidGlassSurface(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp)
-                    .padding(bottom = 10.dp),
+                    .height(40.dp),
+                shape = RoundedCornerShape(20.dp),
+                fillColor = Color(0xFF121215),
+                borderColor = config.defaultBorderColor,
+                blurRadiusPx = 0f,
+                specularAlpha = 0.04f
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(horizontal = 12.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Search,
+                        contentDescription = null,
+                        tint = VaultColors.TextTertiary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Box(modifier = Modifier.weight(1f)) {
+                        if (searchQuery.isEmpty()) {
+                            Text(
+                                text = "Search title, platform, or link...",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = VaultColors.TextTertiary
+                            )
+                        }
+                        BasicTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            singleLine = true,
+                            textStyle = MaterialTheme.typography.bodySmall.copy(
+                                color = VaultColors.TextPrimary
+                            ),
+                            cursorBrush = SolidColor(VaultColors.TextPrimary),
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                    }
+                    if (searchQuery.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .size(24.dp)
+                                .clip(CircleShape)
+                                .clickable { searchQuery = "" },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Clear search",
+                                tint = VaultColors.TextSecondary,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            Spacer(modifier = Modifier.height(8.dp))
+
+            // Primary section chips: All · Shorts · Videos · Photos
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 filters.forEachIndexed { idx, filter ->
                     val label = when (filter) {
                         MediaFilter.ALL -> "All"
+                        MediaFilter.SHORTS -> "Shorts"
                         MediaFilter.VIDEOS -> "Videos"
                         MediaFilter.PHOTOS -> "Photos"
                     }
                     FilterChipPill(
                         label = label,
                         selected = pagerState.currentPage == idx,
-                        onClick = {
-                            scope.launch { pagerState.animateScrollToPage(idx) }
-                        }
+                        onClick = { scope.launch { pagerState.animateScrollToPage(idx) } }
                     )
                 }
             }
 
-            // HorizontalPager strictly inside the active vault (never crosses SFW <-> Locked)
+            Spacer(modifier = Modifier.height(6.dp))
+
+            // Secondary platform chips (All / IG / Reddit / YT) + Favorites toggle pill
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                PlatformFilter.entries.forEach { pf ->
+                    SmallFilterChipPill(
+                        label = pf.label,
+                        selected = platformFilter == pf,
+                        onClick = { platformFilter = pf }
+                    )
+                }
+                Spacer(modifier = Modifier.width(2.dp))
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (favoritesOnly) VaultColors.FavoriteHeart.copy(alpha = 0.22f)
+                            else Color.White.copy(alpha = 0.05f)
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (favoritesOnly) VaultColors.FavoriteHeart.copy(alpha = 0.65f)
+                            else config.defaultBorderColor,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .clickable { favoritesOnly = !favoritesOnly }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            imageVector = if (favoritesOnly) Icons.Rounded.Favorite
+                            else Icons.Rounded.FavoriteBorder,
+                            contentDescription = "Favorites",
+                            tint = if (favoritesOnly) VaultColors.FavoriteHeart else VaultColors.TextSecondary,
+                            modifier = Modifier.size(13.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "Favorites",
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                            fontWeight = if (favoritesOnly) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (favoritesOnly) VaultColors.TextPrimary else VaultColors.TextSecondary
+                        )
+                    }
+                }
+            }
+
+            // HorizontalPager strictly inside the active vault (never crosses SFW <-> Private)
             HorizontalPager(
                 state = pagerState,
                 userScrollEnabled = !inSelectionMode,
@@ -237,195 +480,132 @@ fun VaultGridScreen(
                     .weight(1f)
             ) { page ->
                 val pageFilter = filters.getOrElse(page) { MediaFilter.ALL }
-                val pageItems = when (pageFilter) {
-                    MediaFilter.ALL -> allItems
-                    MediaFilter.VIDEOS -> videosOnly
-                    MediaFilter.PHOTOS -> photosOnly
-                }
-
-                if (pageItems.isEmpty()) {
-                    LaunchedEffect(pageFilter, pageItems.size, allItems.size) {
-                        if (pageFilter != MediaFilter.ALL && allItems.isNotEmpty()) {
-                            onLoadMore()
+                when (pageFilter) {
+                    MediaFilter.ALL -> {
+                        if (homeFeedEntries.isEmpty()) {
+                            EmptySectionPlaceholder(
+                                text = when {
+                                    searchQuery.isNotBlank() || platformFilter != PlatformFilter.ALL || favoritesOnly ->
+                                        "No matching items"
+                                    category == VaultCategory.NSFW -> "No private items"
+                                    else -> "Vault is empty"
+                                }
+                            )
+                        } else {
+                            val listState = rememberLazyListState()
+                            LaunchedEffect(listState, homeFeedEntries.size) {
+                                snapshotFlow { listState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+                                    .distinctUntilChanged()
+                                    .collect { lastVisible ->
+                                        if (lastVisible >= homeFeedEntries.size - 3) onLoadMore()
+                                    }
+                            }
+                            LazyColumn(
+                                state = listState,
+                                contentPadding = PaddingValues(top = 4.dp, bottom = 110.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                items(
+                                    items = homeFeedEntries,
+                                    key = { it.key }
+                                ) { entry ->
+                                    when (entry) {
+                                        is HomeFeedEntry.LongVideo -> {
+                                            LongVideoFeedCard(
+                                                reel = entry.reel,
+                                                showBadges = showBadges,
+                                                onClick = { onOpenLongVideo(entry.reel) },
+                                                onMenuClick = { menuReel = entry.reel }
+                                            )
+                                        }
+                                        is HomeFeedEntry.ShortsShelf -> {
+                                            ShortsShelfBlock(
+                                                items = entry.items,
+                                                showBadges = showBadges,
+                                                onShortClick = onOpenShort
+                                            )
+                                        }
+                                        is HomeFeedEntry.PhotoCard -> {
+                                            PhotoFeedCard(
+                                                reel = entry.reel,
+                                                showBadges = showBadges,
+                                                onClick = { onOpenPhoto(entry.reel) },
+                                                onMenuClick = { menuReel = entry.reel }
+                                            )
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
-                    Box(
-                        modifier = Modifier.fillMaxSize(),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Text(
-                            text = when (pageFilter) {
-                                MediaFilter.ALL -> if (category == VaultCategory.NSFW) "No private items" else "Vault is empty"
-                                MediaFilter.VIDEOS -> "No videos"
-                                MediaFilter.PHOTOS -> "No photos"
+
+                    MediaFilter.VIDEOS -> {
+                        if (videosOnly.isEmpty()) {
+                            EmptySectionPlaceholder(
+                                text = "No horizontal videos yet"
+                            )
+                        } else {
+                            val listState = rememberLazyListState()
+                            LazyColumn(
+                                state = listState,
+                                contentPadding = PaddingValues(top = 4.dp, bottom = 110.dp),
+                                verticalArrangement = Arrangement.spacedBy(16.dp),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                items(
+                                    items = videosOnly,
+                                    key = { "vid_${it.id}" }
+                                ) { reel ->
+                                    LongVideoFeedCard(
+                                        reel = reel,
+                                        showBadges = showBadges,
+                                        onClick = { onOpenLongVideo(reel) },
+                                        onMenuClick = { menuReel = reel }
+                                    )
+                                }
+                            }
+                        }
+                    }
+
+                    MediaFilter.SHORTS -> {
+                        VaultBottomGrid(
+                            items = shortsOnly,
+                            emptyText = "No Shorts",
+                            columns = columns,
+                            showBadges = showBadges,
+                            selectedIds = selectedIds,
+                            inSelectionMode = inSelectionMode,
+                            onToggleSelect = { id ->
+                                selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
                             },
-                            style = MaterialTheme.typography.titleMedium,
-                            color = VaultColors.TextSecondary
+                            onStartSelect = { id ->
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                selectedIds = selectedIds + id
+                            },
+                            onOpenItem = onOpenShort,
+                            onLoadMore = onLoadMore
                         )
                     }
-                } else {
-                    // Bottom-anchored LazyVerticalGrid: newest items (index 0) sit at the bottom;
-                    // scrolling upward reveals older items and prefetches the next batch seamlessly.
-                    val gridState = rememberLazyGridState()
-                    LaunchedEffect(gridState, pageItems.size) {
-                        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
-                            .distinctUntilChanged()
-                            .collect { lastVisible ->
-                                if (pageItems.isNotEmpty() && lastVisible >= pageItems.size - 4) {
-                                    onLoadMore()
-                                }
-                            }
-                    }
 
-                    LazyVerticalGrid(
-                        state = gridState,
-                        columns = GridCells.Fixed(columns.coerceIn(2, 4)),
-                        reverseLayout = true,
-                        contentPadding = PaddingValues(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 108.dp),
-                        horizontalArrangement = Arrangement.spacedBy(2.dp),
-                        verticalArrangement = Arrangement.spacedBy(2.dp),
-                        modifier = Modifier.fillMaxSize()
-                    ) {
-                        items(
-                            items = pageItems,
-                            key = { it.id },
-                            contentType = { it.mediaType }
-                        ) { item ->
-                            val isSelected = item.id in selectedIds
-                            val isVideo = item.mediaType == MediaType.VIDEO
-
-                            Box(
-                                modifier = Modifier
-                                    .aspectRatio(9f / 13f)
-                                    .background(Color(0xFF0E0E10))
-                                    .combinedClickable(
-                                        onClick = {
-                                            if (inSelectionMode) {
-                                                selectedIds = if (isSelected) selectedIds - item.id
-                                                else selectedIds + item.id
-                                            } else {
-                                                onOpenItem(item)
-                                            }
-                                        },
-                                        onLongClick = {
-                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            selectedIds = selectedIds + item.id
-                                        }
-                                    )
-                            ) {
-                                val previewPath = item.thumbPath.ifBlank { item.localVideoPath }
-                                if (previewPath.isNotEmpty() && File(previewPath).exists()) {
-                                    AsyncImage(
-                                        model = File(previewPath),
-                                        contentDescription = null,
-                                        contentScale = ContentScale.Crop,
-                                        modifier = Modifier.fillMaxSize()
-                                    )
-                                }
-
-                                if (isSelected) {
-                                    Box(
-                                        modifier = Modifier
-                                            .fillMaxSize()
-                                            .background(Color.Black.copy(alpha = 0.45f))
-                                            .border(2.dp, Color.White.copy(alpha = 0.90f))
-                                    )
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .size(22.dp)
-                                            .background(VaultColors.TextPrimary, CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = VaultColors.PitchBlack,
-                                            modifier = Modifier.size(14.dp)
-                                        )
-                                    }
-                                } else if (item.savedToGallery) {
-                                    Box(
-                                        modifier = Modifier
-                                            .align(Alignment.TopEnd)
-                                            .padding(6.dp)
-                                            .size(18.dp)
-                                            .background(Color.Black.copy(alpha = 0.58f), CircleShape),
-                                        contentAlignment = Alignment.Center
-                                    ) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = null,
-                                            tint = VaultColors.SavedCheck,
-                                            modifier = Modifier.size(12.dp)
-                                        )
-                                    }
-                                }
-
-                                if (showBadges) {
-                                    if (isVideo) {
-                                        Row(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(5.dp)
-                                                .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
-                                                .padding(horizontal = 4.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Icon(
-                                                imageVector = Icons.Rounded.PlayArrow,
-                                                contentDescription = null,
-                                                tint = Color.White,
-                                                modifier = Modifier.size(11.dp)
-                                            )
-                                            if (item.durationMs > 0L) {
-                                                Spacer(modifier = Modifier.width(2.dp))
-                                                Text(
-                                                    text = FormatUtils.formatDuration(item.durationMs),
-                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                                                    color = Color.White
-                                                )
-                                            }
-                                        }
-                                    } else {
-                                        Row(
-                                            modifier = Modifier
-                                                .align(Alignment.BottomEnd)
-                                                .padding(5.dp)
-                                                .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
-                                                .padding(horizontal = 5.dp, vertical = 2.dp),
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            if (item.isCarousel) {
-                                                Icon(
-                                                    imageVector = Icons.Rounded.Collections,
-                                                    contentDescription = null,
-                                                    tint = Color.White,
-                                                    modifier = Modifier.size(10.dp)
-                                                )
-                                                Spacer(modifier = Modifier.width(3.dp))
-                                                Text(
-                                                    text = "${item.slideCount}",
-                                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                                                    color = Color.White
-                                                )
-                                            } else {
-                                                Text(
-                                                    text = "IMG",
-                                                    style = MaterialTheme.typography.labelMedium.copy(
-                                                        fontSize = 9.sp,
-                                                        fontWeight = FontWeight.SemiBold,
-                                                        letterSpacing = 0.4.sp
-                                                    ),
-                                                    color = Color.White
-                                                )
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                    MediaFilter.PHOTOS -> {
+                        VaultBottomGrid(
+                            items = photosOnly,
+                            emptyText = "No photos",
+                            columns = columns,
+                            showBadges = showBadges,
+                            selectedIds = selectedIds,
+                            inSelectionMode = inSelectionMode,
+                            onToggleSelect = { id ->
+                                selectedIds = if (id in selectedIds) selectedIds - id else selectedIds + id
+                            },
+                            onStartSelect = { id ->
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                selectedIds = selectedIds + id
+                            },
+                            onOpenItem = onOpenPhoto,
+                            onLoadMore = onLoadMore
+                        )
                     }
                 }
             }
@@ -484,6 +664,147 @@ fun VaultGridScreen(
         }
     }
 
+    // Per-card three-dot menu sheet (Info, Copy Link, Favorite, Save, Move, Delete)
+    menuReel?.let { reel ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { menuReel = null },
+            sheetState = sheetState,
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.6f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 6.dp),
+                verticalArrangement = Arrangement.spacedBy(2.dp)
+            ) {
+                HomeSheetItem(
+                    icon = Icons.Rounded.Info,
+                    label = "Info",
+                    onClick = {
+                        menuReel = null
+                        infoReel = reel
+                    }
+                )
+                HomeSheetItem(
+                    icon = Icons.Rounded.ContentCopy,
+                    label = "Copy Link",
+                    onClick = {
+                        menuReel = null
+                        clipboard.setText(AnnotatedString(reel.sourceUrl))
+                        onCopyLink("Link copied")
+                    }
+                )
+                HomeSheetItem(
+                    icon = if (reel.isFavorite) Icons.Rounded.Favorite else Icons.Rounded.FavoriteBorder,
+                    label = if (reel.isFavorite) "Remove Favorite" else "Favorite",
+                    tint = if (reel.isFavorite) VaultColors.FavoriteHeart else VaultColors.TextPrimary,
+                    onClick = {
+                        menuReel = null
+                        onToggleFavorite(reel)
+                    }
+                )
+                HomeSheetItem(
+                    icon = Icons.Rounded.Download,
+                    label = "Save to Gallery",
+                    onClick = {
+                        menuReel = null
+                        if (category == VaultCategory.NSFW) {
+                            exportConfirmReel = reel
+                        } else {
+                            onSaveToGallery(reel)
+                        }
+                    }
+                )
+                HomeSheetItem(
+                    icon = Icons.Rounded.SwapHoriz,
+                    label = if (category == VaultCategory.SFW) "Move to Locked" else "Move to Unlocked",
+                    onClick = {
+                        menuReel = null
+                        onMoveCategory(reel)
+                    }
+                )
+                HorizontalDivider(color = config.defaultBorderColor, modifier = Modifier.padding(vertical = 4.dp))
+                HomeSheetItem(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = if (reel.isCarousel) "Delete Carousel" else "Delete",
+                    tint = VaultColors.SubtleDanger,
+                    onClick = {
+                        menuReel = null
+                        deleteConfirmReel = reel
+                    }
+                )
+                Spacer(modifier = Modifier.height(10.dp))
+            }
+        }
+    }
+
+    infoReel?.let { reel ->
+        val dateStr = remember(reel.createdAt) {
+            SimpleDateFormat("MMM d, yyyy • HH:mm", Locale.getDefault()).format(Date(reel.createdAt))
+        }
+        val resStr = if (reel.width > 0 && reel.height > 0) "${reel.width} × ${reel.height}" else "Unknown"
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        ModalBottomSheet(
+            onDismissRequest = { infoReel = null },
+            sheetState = sheetState,
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.6f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = if (reel.mediaType == MediaType.VIDEO) "Video Info" else "Photo Info",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = VaultColors.TextPrimary
+                )
+                HomeInfoRow("Title", reel.title.ifBlank { "Untitled" })
+                HomeInfoRow("Platform", reel.platform)
+                HomeInfoRow("Source URL", reel.sourceUrl)
+                HomeInfoRow("File Size", FormatUtils.formatBytes(reel.fileSizeBytes))
+                HomeInfoRow("Resolution", resStr)
+                HomeInfoRow("Saved", dateStr)
+                Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+    }
+
+    exportConfirmReel?.let { reel ->
+        GlassConfirmDialog(
+            title = "Export private item?",
+            message = "This copies the exact original file into public Movies/ReelVault or Pictures/ReelVault.",
+            confirmLabel = "Export",
+            onCancel = { exportConfirmReel = null },
+            onConfirm = {
+                exportConfirmReel = null
+                onSaveToGallery(reel)
+            }
+        )
+    }
+
+    deleteConfirmReel?.let { reel ->
+        GlassConfirmDialog(
+            title = "Delete item?",
+            message = "This permanently removes the offline copy from your vault.",
+            confirmLabel = "Delete",
+            isDestructive = true,
+            onCancel = { deleteConfirmReel = null },
+            onConfirm = {
+                deleteConfirmReel = null
+                onDelete(reel)
+            }
+        )
+    }
+
     if (showBatchExportConfirm) {
         GlassConfirmDialog(
             title = "Export ${selectedItems.size} private items?",
@@ -511,6 +832,592 @@ fun VaultGridScreen(
                 selectedIds = emptySet()
             }
         )
+    }
+}
+
+private fun buildHomeFeedEntries(
+    longVideos: List<ReelEntity>,
+    shorts: List<ReelEntity>,
+    photos: List<ReelEntity>
+): List<HomeFeedEntry> {
+    val entries = mutableListOf<HomeFeedEntry>()
+    var vIdx = 0
+    var sIdx = 0
+    var pIdx = 0
+    var shelfCount = 0
+
+    while (vIdx < longVideos.size || sIdx < shorts.size || pIdx < photos.size) {
+        repeat(if (vIdx == 0) 2 else 1) {
+            if (vIdx < longVideos.size) {
+                entries.add(HomeFeedEntry.LongVideo(longVideos[vIdx++]))
+            }
+        }
+        if (sIdx < shorts.size) {
+            val end = (sIdx + 4).coerceAtMost(shorts.size)
+            entries.add(HomeFeedEntry.ShortsShelf(shelfCount++, shorts.subList(sIdx, end)))
+            sIdx = end
+        }
+        if (pIdx < photos.size) {
+            entries.add(HomeFeedEntry.PhotoCard(photos[pIdx++]))
+        }
+    }
+    return entries
+}
+
+@Composable
+private fun EmptySectionPlaceholder(text: String) {
+    Box(
+        modifier = Modifier.fillMaxSize(),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = text,
+            style = MaterialTheme.typography.titleMedium,
+            color = VaultColors.TextSecondary
+        )
+    }
+}
+
+@Composable
+private fun LongVideoFeedCard(
+    reel: ReelEntity,
+    showBadges: Boolean,
+    onClick: () -> Unit,
+    onMenuClick: () -> Unit
+) {
+    val dateLabel = remember(reel.createdAt) { formatShortDate(reel.createdAt) }
+    val previewPath = reel.thumbPath.ifBlank { reel.localVideoPath }
+    val progress = if (reel.durationMs > 0L && reel.lastPositionMs > 0L) {
+        (reel.lastPositionMs.toFloat() / reel.durationMs.toFloat()).coerceIn(0f, 1f)
+    } else 0f
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(16f / 9f)
+                .background(Color(0xFF0E0E10))
+        ) {
+            if (previewPath.isNotEmpty() && File(previewPath).exists()) {
+                AsyncImage(
+                    model = File(previewPath),
+                    contentDescription = reel.title,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxSize()
+                )
+            }
+            if (showBadges && reel.durationMs > 0L) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomEnd)
+                        .padding(8.dp)
+                        .background(Color.Black.copy(alpha = 0.78f), RoundedCornerShape(6.dp))
+                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                ) {
+                    Text(
+                        text = FormatUtils.formatDuration(reel.durationMs),
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                        color = Color.White
+                    )
+                }
+            }
+            if (progress > 0.02f && progress < 0.98f) {
+                Box(
+                    modifier = Modifier
+                        .align(Alignment.BottomStart)
+                        .fillMaxWidth()
+                        .height(3.dp)
+                        .background(Color.White.copy(alpha = 0.25f))
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth(progress)
+                            .height(3.dp)
+                            .background(VaultColors.SubtleDanger)
+                    )
+                }
+            }
+        }
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 10.dp, bottom = 4.dp),
+            verticalAlignment = Alignment.Top
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = reel.title.ifBlank { "Untitled video" },
+                    style = MaterialTheme.typography.titleMedium.copy(fontSize = 15.sp),
+                    color = VaultColors.TextPrimary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(modifier = Modifier.height(2.dp))
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        text = "${reel.platform} · $dateLabel",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = VaultColors.TextSecondary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                    if (reel.isFavorite) {
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Icon(
+                            imageVector = Icons.Rounded.Favorite,
+                            contentDescription = "Favorite",
+                            tint = VaultColors.FavoriteHeart,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onMenuClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "Options",
+                    tint = VaultColors.TextSecondary,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun ShortsShelfBlock(
+    items: List<ReelEntity>,
+    showBadges: Boolean,
+    onShortClick: (ReelEntity) -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 14.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            Icon(
+                imageVector = Icons.Rounded.SmartDisplay,
+                contentDescription = null,
+                tint = VaultColors.SubtleDanger,
+                modifier = Modifier.size(18.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "Shorts",
+                style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.SemiBold),
+                color = VaultColors.TextPrimary
+            )
+        }
+
+        val rows = remember(items) { items.chunked(2) }
+        rows.forEach { rowItems ->
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                rowItems.forEach { short ->
+                    val previewPath = short.thumbPath.ifBlank { short.localVideoPath }
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .aspectRatio(9f / 13f)
+                            .clip(RoundedCornerShape(12.dp))
+                            .background(Color(0xFF0E0E10))
+                            .clickable { onShortClick(short) }
+                    ) {
+                        if (previewPath.isNotEmpty() && File(previewPath).exists()) {
+                            AsyncImage(
+                                model = File(previewPath),
+                                contentDescription = short.title,
+                                contentScale = ContentScale.Crop,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .align(Alignment.BottomCenter)
+                                .fillMaxWidth()
+                                .height(68.dp)
+                                .background(
+                                    Brush.verticalGradient(
+                                        colors = listOf(Color.Transparent, Color.Black.copy(alpha = 0.78f))
+                                    )
+                                )
+                        )
+                        if (showBadges && short.durationMs > 0L) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(6.dp)
+                                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
+                                    .padding(horizontal = 5.dp, vertical = 2.dp)
+                            ) {
+                                Text(
+                                    text = FormatUtils.formatDuration(short.durationMs),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                    color = Color.White
+                                )
+                            }
+                        }
+                        Text(
+                            text = short.title.ifBlank { short.platform },
+                            style = MaterialTheme.typography.bodySmall.copy(
+                                fontWeight = FontWeight.Medium,
+                                lineHeight = 15.sp
+                            ),
+                            color = Color.White,
+                            maxLines = 2,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier
+                                .align(Alignment.BottomStart)
+                                .padding(horizontal = 8.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+                if (rowItems.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PhotoFeedCard(
+    reel: ReelEntity,
+    showBadges: Boolean,
+    onClick: () -> Unit,
+    onMenuClick: () -> Unit
+) {
+    val slides = remember(reel.id, reel.carouselPaths, reel.localVideoPath) { reel.allMediaPaths() }
+    val dateLabel = remember(reel.createdAt) { formatShortDate(reel.createdAt) }
+    val cardPagerState = rememberPagerState(pageCount = { slides.size.coerceAtLeast(1) })
+    val videoExts = remember { setOf("mp4", "mkv", "webm", "mov", "m4v") }
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .aspectRatio(4f / 3f)
+                .background(Color(0xFF0E0E10))
+        ) {
+            if (slides.size > 1) {
+                HorizontalPager(
+                    state = cardPagerState,
+                    modifier = Modifier.fillMaxSize()
+                ) { idx ->
+                    val path = slides[idx]
+                    val displayPath = if (File(path).extension.lowercase() in videoExts &&
+                        reel.thumbPath.isNotBlank() && File(reel.thumbPath).exists()
+                    ) reel.thumbPath else path
+                    if (File(displayPath).exists()) {
+                        AsyncImage(
+                            model = File(displayPath),
+                            contentDescription = reel.title,
+                            contentScale = ContentScale.Crop,
+                            modifier = Modifier.fillMaxSize()
+                        )
+                    }
+                }
+            } else {
+                val path = slides.firstOrNull().orEmpty()
+                if (path.isNotEmpty() && File(path).exists()) {
+                    AsyncImage(
+                        model = File(path),
+                        contentDescription = reel.title,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+            }
+
+            if (showBadges) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(8.dp)
+                        .background(Color.Black.copy(alpha = 0.72f), RoundedCornerShape(10.dp))
+                        .padding(horizontal = 7.dp, vertical = 3.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    if (slides.size > 1) {
+                        Icon(
+                            imageVector = Icons.Rounded.Collections,
+                            contentDescription = null,
+                            tint = Color.White,
+                            modifier = Modifier.size(12.dp)
+                        )
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text(
+                            text = "${cardPagerState.currentPage + 1}/${slides.size}",
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                            color = Color.White
+                        )
+                    } else {
+                        Text(
+                            text = "IMG",
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                            color = Color.White
+                        )
+                    }
+                }
+            }
+
+            if (slides.size > 1) {
+                Row(
+                    modifier = Modifier
+                        .align(Alignment.BottomCenter)
+                        .padding(bottom = 10.dp)
+                        .background(Color.Black.copy(alpha = 0.45f), CircleShape)
+                        .padding(horizontal = 8.dp, vertical = 4.dp),
+                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    val dotCount = slides.size.coerceAtMost(8)
+                    val activeDot = cardPagerState.currentPage.coerceIn(0, dotCount - 1)
+                    repeat(dotCount) { idx ->
+                        Box(
+                            modifier = Modifier
+                                .size(if (idx == activeDot) 6.dp else 5.dp)
+                                .background(
+                                    if (idx == activeDot) Color.White else Color.White.copy(alpha = 0.42f),
+                                    CircleShape
+                                )
+                        )
+                    }
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(start = 14.dp, end = 6.dp, top = 8.dp, bottom = 2.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = reel.title.ifBlank { "${reel.platform} photo" },
+                    style = MaterialTheme.typography.bodyMedium.copy(fontWeight = FontWeight.Medium),
+                    color = VaultColors.TextPrimary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Text(
+                    text = "${reel.platform} · $dateLabel" +
+                        if (slides.size > 1) " · ${slides.size} slides" else "",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VaultColors.TextSecondary,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            Box(
+                modifier = Modifier
+                    .size(36.dp)
+                    .clip(CircleShape)
+                    .clickable(onClick = onMenuClick),
+                contentAlignment = Alignment.Center
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.MoreVert,
+                    contentDescription = "Options",
+                    tint = VaultColors.TextSecondary,
+                    modifier = Modifier.size(19.dp)
+                )
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun VaultBottomGrid(
+    items: List<ReelEntity>,
+    emptyText: String,
+    columns: Int,
+    showBadges: Boolean,
+    selectedIds: Set<String>,
+    inSelectionMode: Boolean,
+    onToggleSelect: (String) -> Unit,
+    onStartSelect: (String) -> Unit,
+    onOpenItem: (ReelEntity) -> Unit,
+    onLoadMore: () -> Unit
+) {
+    if (items.isEmpty()) {
+        EmptySectionPlaceholder(text = emptyText)
+        return
+    }
+
+    // Bottom-anchored LazyVerticalGrid: newest items (index 0) sit at the bottom
+    val gridState = rememberLazyGridState()
+    LaunchedEffect(gridState, items.size) {
+        snapshotFlow { gridState.layoutInfo.visibleItemsInfo.lastOrNull()?.index ?: 0 }
+            .distinctUntilChanged()
+            .collect { lastVisible ->
+                if (items.isNotEmpty() && lastVisible >= items.size - 4) {
+                    onLoadMore()
+                }
+            }
+    }
+
+    LazyVerticalGrid(
+        state = gridState,
+        columns = GridCells.Fixed(columns.coerceIn(2, 4)),
+        reverseLayout = true,
+        contentPadding = PaddingValues(start = 2.dp, end = 2.dp, top = 8.dp, bottom = 108.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp),
+        verticalArrangement = Arrangement.spacedBy(2.dp),
+        modifier = Modifier.fillMaxSize()
+    ) {
+        items(
+            items = items,
+            key = { it.id },
+            contentType = { it.mediaType }
+        ) { item ->
+            val isSelected = item.id in selectedIds
+            val isVideo = item.mediaType == MediaType.VIDEO
+
+            Box(
+                modifier = Modifier
+                    .aspectRatio(9f / 13f)
+                    .background(Color(0xFF0E0E10))
+                    .combinedClickable(
+                        onClick = {
+                            if (inSelectionMode) onToggleSelect(item.id)
+                            else onOpenItem(item)
+                        },
+                        onLongClick = { onStartSelect(item.id) }
+                    )
+            ) {
+                val previewPath = item.thumbPath.ifBlank { item.localVideoPath }
+                if (previewPath.isNotEmpty() && File(previewPath).exists()) {
+                    AsyncImage(
+                        model = File(previewPath),
+                        contentDescription = null,
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier.fillMaxSize()
+                    )
+                }
+
+                if (isSelected) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .background(Color.Black.copy(alpha = 0.45f))
+                            .border(2.dp, Color.White.copy(alpha = 0.90f))
+                    )
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(22.dp)
+                            .background(VaultColors.TextPrimary, CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = VaultColors.PitchBlack,
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                } else if (item.savedToGallery) {
+                    Box(
+                        modifier = Modifier
+                            .align(Alignment.TopEnd)
+                            .padding(6.dp)
+                            .size(18.dp)
+                            .background(Color.Black.copy(alpha = 0.58f), CircleShape),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = null,
+                            tint = VaultColors.SavedCheck,
+                            modifier = Modifier.size(12.dp)
+                        )
+                    }
+                }
+
+                if (showBadges) {
+                    if (isVideo) {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(5.dp)
+                                .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
+                                .padding(horizontal = 4.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.PlayArrow,
+                                contentDescription = null,
+                                tint = Color.White,
+                                modifier = Modifier.size(11.dp)
+                            )
+                            if (item.durationMs > 0L) {
+                                Spacer(modifier = Modifier.width(2.dp))
+                                Text(
+                                    text = FormatUtils.formatDuration(item.durationMs),
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier
+                                .align(Alignment.BottomEnd)
+                                .padding(5.dp)
+                                .background(Color.Black.copy(alpha = 0.62f), RoundedCornerShape(5.dp))
+                                .padding(horizontal = 5.dp, vertical = 2.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            if (item.isCarousel) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Collections,
+                                    contentDescription = null,
+                                    tint = Color.White,
+                                    modifier = Modifier.size(10.dp)
+                                )
+                                Spacer(modifier = Modifier.width(3.dp))
+                                Text(
+                                    text = "${item.slideCount}",
+                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                    color = Color.White
+                                )
+                            } else {
+                                Text(
+                                    text = "IMG",
+                                    style = MaterialTheme.typography.labelMedium.copy(
+                                        fontSize = 9.sp,
+                                        fontWeight = FontWeight.SemiBold,
+                                        letterSpacing = 0.4.sp
+                                    ),
+                                    color = Color.White
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -544,8 +1451,37 @@ private fun FilterChipPill(
 }
 
 @Composable
+private fun SmallFilterChipPill(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val config = LocalGlassConfig.current
+    Box(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .background(if (selected) Color.White.copy(alpha = 0.14f) else Color.White.copy(alpha = 0.04f))
+            .border(
+                width = 1.dp,
+                color = if (selected) config.specularBorderColor else config.defaultBorderColor,
+                shape = RoundedCornerShape(14.dp)
+            )
+            .clickable(onClick = onClick)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+            color = if (selected) VaultColors.TextPrimary else VaultColors.TextSecondary
+        )
+    }
+}
+
+@Composable
 private fun BatchActionChip(
-    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    icon: ImageVector,
     label: String,
     tint: Color = VaultColors.TextPrimary,
     onClick: () -> Unit
@@ -569,4 +1505,59 @@ private fun BatchActionChip(
             color = tint
         )
     }
+}
+
+@Composable
+private fun HomeSheetItem(
+    icon: ImageVector,
+    label: String,
+    tint: Color = VaultColors.TextPrimary,
+    onClick: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable(onClick = onClick)
+            .padding(horizontal = 14.dp, vertical = 13.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = tint,
+            modifier = Modifier.size(21.dp)
+        )
+        Spacer(modifier = Modifier.width(14.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.bodyMedium,
+            fontWeight = FontWeight.Medium,
+            color = tint
+        )
+    }
+}
+
+@Composable
+private fun HomeInfoRow(label: String, value: String) {
+    Column(modifier = Modifier.fillMaxWidth()) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            color = VaultColors.TextTertiary
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = value,
+            style = MaterialTheme.typography.bodyMedium,
+            color = VaultColors.TextPrimary,
+            maxLines = 3,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+private fun formatShortDate(timestampMs: Long): String {
+    return runCatching {
+        SimpleDateFormat("MMM d", Locale.getDefault()).format(Date(timestampMs))
+    }.getOrDefault("")
 }

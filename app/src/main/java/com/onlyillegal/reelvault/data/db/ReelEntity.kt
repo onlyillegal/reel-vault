@@ -48,4 +48,13 @@ data class ReelEntity(
 
     val slideCount: Int
         get() = allMediaPaths().size
+
+    /**
+     * Horizontal videos (width > height) are classified as Long/Video; vertical/square as Short.
+     */
+    val isLongVideo: Boolean
+        get() = mediaType == MediaType.VIDEO && width > 0 && height > 0 && width > height
+
+    val isShortVideo: Boolean
+        get() = mediaType == MediaType.VIDEO && !isLongVideo
 }

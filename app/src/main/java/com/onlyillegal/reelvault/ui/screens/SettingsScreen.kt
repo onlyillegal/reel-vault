@@ -301,7 +301,7 @@ fun SettingsScreen(
                     Column(modifier = Modifier.fillMaxWidth()) {
                         PresetRow(
                             title = "Default Launch Tab",
-                            options = listOf("ADD" to "Add (+)", "SFW" to "SFW"),
+                            options = listOf("SFW" to "Main Vault", "ADD" to "Add (+)"),
                             selected = settings.defaultLaunchTab,
                             onSelect = onSetDefaultLaunchTab
                         )

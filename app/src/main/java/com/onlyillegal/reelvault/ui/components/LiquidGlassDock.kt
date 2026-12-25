@@ -21,6 +21,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.Icon
@@ -40,18 +41,19 @@ import com.onlyillegal.reelvault.ui.theme.VaultColors
 
 enum class VaultTab {
     SFW,
+    MUSIC,
     ADD,
     NSFW,
     SETTINGS
 }
 
 /**
- * Wide floating Liquid Glass pill dock (~80% screen width, configurable in Settings)
- * with 4 equal-sized vector icons and zero text labels:
- * 1. SFW
- * 2. Add (+)
- * 3. Locked / NSFW
- * 4. Settings (Gear)
+ * Wide floating Liquid Glass pill dock with 5 equal-sized vector icons and zero text labels:
+ * 1. Main Vault (SFW)
+ * 2. Music
+ * 3. Add (+)
+ * 4. Private (NSFW Lock)
+ * 5. Settings (Gear)
  */
 @Composable
 fun LiquidGlassDock(
@@ -60,7 +62,7 @@ fun LiquidGlassDock(
     modifier: Modifier = Modifier
 ) {
     val config = LocalGlassConfig.current
-    val widthFraction = (config.dockWidthPercent / 100f).coerceIn(0.72f, 0.92f)
+    val widthFraction = (config.dockWidthPercent / 100f).coerceIn(0.76f, 0.94f)
     val dockFill = Color(0xFF141416).copy(alpha = config.dockOpacity.coerceIn(0.45f, 0.96f))
 
     Box(
@@ -85,15 +87,22 @@ fun LiquidGlassDock(
                 modifier = Modifier
                     .fillMaxWidth()
                     .fillMaxHeight()
-                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                    .padding(horizontal = 5.dp, vertical = 5.dp),
                 verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                horizontalArrangement = Arrangement.spacedBy(2.dp)
             ) {
                 DockIconSlot(
                     icon = Icons.Rounded.SmartDisplay,
-                    contentDescription = "SFW",
+                    contentDescription = "Main Vault",
                     selected = activeTab == VaultTab.SFW,
                     onClick = { onSelectTab(VaultTab.SFW) },
+                    modifier = Modifier.weight(1f)
+                )
+                DockIconSlot(
+                    icon = Icons.Rounded.MusicNote,
+                    contentDescription = "Music",
+                    selected = activeTab == VaultTab.MUSIC,
+                    onClick = { onSelectTab(VaultTab.MUSIC) },
                     modifier = Modifier.weight(1f)
                 )
                 DockIconSlot(
@@ -105,7 +114,7 @@ fun LiquidGlassDock(
                 )
                 DockIconSlot(
                     icon = Icons.Rounded.Lock,
-                    contentDescription = "Locked",
+                    contentDescription = "Private",
                     selected = activeTab == VaultTab.NSFW,
                     onClick = { onSelectTab(VaultTab.NSFW) },
                     modifier = Modifier.weight(1f)

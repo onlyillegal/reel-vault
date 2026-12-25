@@ -20,6 +20,7 @@ enum class MediaType {
 
 enum class MediaFilter {
     ALL,
+    SHORTS,
     VIDEOS,
     PHOTOS
 }
