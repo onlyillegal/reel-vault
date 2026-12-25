@@ -38,19 +38,24 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Collections
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlaylistAdd
+import androidx.compose.material.icons.rounded.PlaylistPlay
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -78,6 +83,7 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
@@ -87,13 +93,23 @@ import androidx.compose.ui.unit.sp
 import coil.compose.AsyncImage
 import com.onlyillegal.reelvault.data.db.MediaFilter
 import com.onlyillegal.reelvault.data.db.MediaType
+import com.onlyillegal.reelvault.data.db.PlaylistEntity
+import com.onlyillegal.reelvault.data.db.PlaylistItemCrossRef
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
+import com.onlyillegal.reelvault.data.share.SharePackCodec
+import com.onlyillegal.reelvault.ui.components.AddToPlaylistSheet
+import com.onlyillegal.reelvault.ui.components.CreateOrRenamePlaylistDialog
 import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassIconButton
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
+import com.onlyillegal.reelvault.ui.components.MediaSortOption
+import com.onlyillegal.reelvault.ui.components.RenameAndTagsDialog
+import com.onlyillegal.reelvault.ui.components.SortDropdownChip
+import com.onlyillegal.reelvault.ui.components.TagChipsRow
+import com.onlyillegal.reelvault.ui.components.sortMediaItems
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
@@ -154,9 +170,17 @@ fun VaultGridScreen(
     onBatchSaveToGallery: (List<ReelEntity>) -> Unit,
     onBatchMoveCategory: (List<ReelEntity>) -> Unit,
     onBatchDelete: (List<ReelEntity>) -> Unit,
+    playlists: List<PlaylistEntity> = emptyList(),
+    playlistCrossRefs: List<PlaylistItemCrossRef> = emptyList(),
+    onCreatePlaylist: (name: String) -> Unit = {},
+    onRenamePlaylist: (playlistId: String, newName: String) -> Unit = { _, _ -> },
+    onDeletePlaylist: (playlistId: String) -> Unit = {},
+    onAddToPlaylist: (playlistId: String, reelIds: List<String>) -> Unit = { _, _ -> },
+    onRenameAndTags: (id: String, title: String, tags: String) -> Unit = { _, _, _ -> },
     onLoadMore: () -> Unit = {},
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
+    val context = LocalContext.current
     val config = LocalGlassConfig.current
     val haptics = LocalHapticFeedback.current
     val clipboard = LocalClipboardManager.current
@@ -171,6 +195,15 @@ fun VaultGridScreen(
     var searchQuery by remember { mutableStateOf("") }
     var platformFilter by remember { mutableStateOf(PlatformFilter.ALL) }
     var favoritesOnly by remember { mutableStateOf(false) }
+    var sortOption by remember { mutableStateOf(MediaSortOption.NEWEST) }
+    var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
+
+    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var playlistMenuTarget by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var playlistToRename by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var playlistToDelete by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var addToPlaylistIds by remember { mutableStateOf<List<String>?>(null) }
+    var renameTagsReel by remember { mutableStateOf<ReelEntity?>(null) }
 
     var selectedIds by remember { mutableStateOf(setOf<String>()) }
     var showBatchDeleteConfirm by remember { mutableStateOf(false) }
@@ -181,6 +214,12 @@ fun VaultGridScreen(
     var deleteConfirmReel by remember { mutableStateOf<ReelEntity?>(null) }
     var exportConfirmReel by remember { mutableStateOf<ReelEntity?>(null) }
 
+    LaunchedEffect(playlists) {
+        if (selectedPlaylistId != null && playlists.none { it.id == selectedPlaylistId }) {
+            selectedPlaylistId = null
+        }
+    }
+
     LaunchedEffect(pagerState.currentPage) {
         val currentFilter = filters.getOrElse(pagerState.currentPage) { MediaFilter.ALL }
         if (currentFilter != activeFilter) {
@@ -188,11 +227,17 @@ fun VaultGridScreen(
         }
     }
 
-    // Filter strictly within this vault (exclude any Audio/Music items)
-    val scopedItems = remember(allItems, searchQuery, platformFilter, favoritesOnly) {
+    val selectedPlaylistReelIds = remember(selectedPlaylistId, playlistCrossRefs) {
+        if (selectedPlaylistId == null) null
+        else playlistCrossRefs.filter { it.playlistId == selectedPlaylistId }.map { it.reelId }.toSet()
+    }
+
+    // Filter strictly within this vault (exclude any Audio/Music items), include tags & playlist filter, and apply sort
+    val scopedItems = remember(allItems, searchQuery, platformFilter, favoritesOnly, selectedPlaylistReelIds, sortOption) {
         val q = searchQuery.trim()
-        allItems.filter { item ->
+        val filtered = allItems.filter { item ->
             if (item.mediaType == MediaType.AUDIO) return@filter false
+            if (selectedPlaylistReelIds != null && item.id !in selectedPlaylistReelIds) return@filter false
             if (favoritesOnly && !item.isFavorite) return@filter false
             val matchesPlatform = when (platformFilter) {
                 PlatformFilter.ALL -> true
@@ -211,9 +256,11 @@ fun VaultGridScreen(
             if (q.isEmpty()) true else {
                 item.title.contains(q, ignoreCase = true) ||
                     item.platform.contains(q, ignoreCase = true) ||
-                    item.sourceUrl.contains(q, ignoreCase = true)
+                    item.sourceUrl.contains(q, ignoreCase = true) ||
+                    item.tags.contains(q, ignoreCase = true)
             }
         }
+        sortMediaItems(filtered, sortOption)
     }
 
     val shortsOnly = remember(scopedItems) {
@@ -473,6 +520,89 @@ fun VaultGridScreen(
                         )
                     }
                 }
+                Spacer(modifier = Modifier.width(2.dp))
+                SortDropdownChip(
+                    selected = sortOption,
+                    onSelect = { sortOption = it }
+                )
+            }
+
+            // Custom playlists row (+ Playlist + scoped playlist filter pills; long-press pill to rename/delete)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp)
+                    .padding(bottom = 8.dp),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(Color.White.copy(alpha = 0.07f))
+                        .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
+                        .clickable { showCreatePlaylistDialog = true }
+                        .padding(horizontal = 10.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Add,
+                        contentDescription = "New playlist",
+                        tint = VaultColors.SavedCheck,
+                        modifier = Modifier.size(13.dp)
+                    )
+                    Text(
+                        text = "Playlist",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                        color = VaultColors.SavedCheck,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+
+                playlists.forEach { pl ->
+                    val selected = selectedPlaylistId == pl.id
+                    Row(
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(14.dp))
+                            .background(
+                                if (selected) VaultColors.TextPrimary else Color.White.copy(alpha = 0.05f)
+                            )
+                            .border(
+                                width = 1.dp,
+                                color = if (selected) Color.Transparent else config.defaultBorderColor,
+                                shape = RoundedCornerShape(14.dp)
+                            )
+                            .combinedClickable(
+                                onClick = {
+                                    selectedPlaylistId = if (selected) null else pl.id
+                                },
+                                onLongClick = {
+                                    haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                    playlistMenuTarget = pl
+                                }
+                            )
+                            .padding(horizontal = 10.dp, vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.PlaylistPlay,
+                            contentDescription = null,
+                            tint = if (selected) VaultColors.PitchBlack else VaultColors.TextSecondary,
+                            modifier = Modifier.size(14.dp)
+                        )
+                        Text(
+                            text = pl.name,
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                            color = if (selected) VaultColors.PitchBlack else VaultColors.TextSecondary,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
             }
 
             // HorizontalPager strictly inside the active vault (never crosses SFW <-> Private)
@@ -682,7 +812,7 @@ fun VaultGridScreen(
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                        .padding(horizontal = 8.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
@@ -696,6 +826,23 @@ fun VaultGridScreen(
                                 onBatchSaveToGallery(selectedItems)
                                 selectedIds = emptySet()
                             }
+                        }
+                    )
+                    BatchActionChip(
+                        icon = Icons.Rounded.PlaylistAdd,
+                        label = "Playlist",
+                        onClick = {
+                            addToPlaylistIds = selectedItems.map { it.id }
+                        }
+                    )
+                    BatchActionChip(
+                        icon = Icons.Rounded.Share,
+                        label = "Share Code",
+                        onClick = {
+                            val code = SharePackCodec.encode(selectedItems)
+                            SharePackCodec.copyAndShare(context, code, selectedItems.size)
+                            onCopyLink("Pack code copied (${selectedItems.size})")
+                            selectedIds = emptySet()
                         }
                     )
                     BatchActionChip(
@@ -717,7 +864,7 @@ fun VaultGridScreen(
         }
     }
 
-    // Per-card three-dot menu sheet (Info, Copy Link, Favorite, Save, Move, Delete)
+    // Per-card three-dot menu sheet (Info, Copy Link, Rename & Tags, Add to playlist, Favorite, Save, Move, Delete)
     menuReel?.let { reel ->
         val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
         ModalBottomSheet(
@@ -740,6 +887,22 @@ fun VaultGridScreen(
                     onClick = {
                         menuReel = null
                         infoReel = reel
+                    }
+                )
+                HomeSheetItem(
+                    icon = Icons.Rounded.Edit,
+                    label = "Rename & Tags",
+                    onClick = {
+                        menuReel = null
+                        renameTagsReel = reel
+                    }
+                )
+                HomeSheetItem(
+                    icon = Icons.Rounded.PlaylistAdd,
+                    label = "Add to playlist",
+                    onClick = {
+                        menuReel = null
+                        addToPlaylistIds = listOf(reel.id)
                     }
                 )
                 HomeSheetItem(
@@ -826,9 +989,121 @@ fun VaultGridScreen(
                 HomeInfoRow("File Size", FormatUtils.formatBytes(reel.fileSizeBytes))
                 HomeInfoRow("Resolution", resStr)
                 HomeInfoRow("Saved", dateStr)
+                TagChipsRow(reel.tags)
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
+    }
+
+    renameTagsReel?.let { reel ->
+        RenameAndTagsDialog(
+            initialTitle = reel.title,
+            initialTags = reel.tags,
+            onDismiss = { renameTagsReel = null },
+            onSave = { newTitle, newTags ->
+                renameTagsReel = null
+                onRenameAndTags(reel.id, newTitle, newTags)
+            }
+        )
+    }
+
+    addToPlaylistIds?.let { targetIds ->
+        AddToPlaylistSheet(
+            playlists = playlists,
+            itemCount = targetIds.size,
+            onDismiss = { addToPlaylistIds = null },
+            onSelectPlaylist = { pl ->
+                addToPlaylistIds = null
+                onAddToPlaylist(pl.id, targetIds)
+                selectedIds = emptySet()
+            },
+            onRequestCreateNew = {
+                addToPlaylistIds = null
+                showCreatePlaylistDialog = true
+            }
+        )
+    }
+
+    if (showCreatePlaylistDialog) {
+        CreateOrRenamePlaylistDialog(
+            title = "New Playlist",
+            confirmLabel = "Create",
+            onDismiss = { showCreatePlaylistDialog = false },
+            onConfirm = { name ->
+                showCreatePlaylistDialog = false
+                onCreatePlaylist(name)
+            }
+        )
+    }
+
+    playlistMenuTarget?.let { pl ->
+        ModalBottomSheet(
+            onDismissRequest = { playlistMenuTarget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.6f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 16.dp, vertical = 8.dp)
+            ) {
+                Text(
+                    text = pl.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = VaultColors.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 14.dp, vertical = 8.dp)
+                )
+                HorizontalDivider(color = config.defaultBorderColor)
+                HomeSheetItem(
+                    icon = Icons.Rounded.Edit,
+                    label = "Rename playlist",
+                    onClick = {
+                        playlistMenuTarget = null
+                        playlistToRename = pl
+                    }
+                )
+                HomeSheetItem(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = "Delete playlist (keeps media)",
+                    tint = VaultColors.SubtleDanger,
+                    onClick = {
+                        playlistMenuTarget = null
+                        playlistToDelete = pl
+                    }
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+            }
+        }
+    }
+
+    playlistToRename?.let { pl ->
+        CreateOrRenamePlaylistDialog(
+            title = "Rename Playlist",
+            initialName = pl.name,
+            confirmLabel = "Rename",
+            onDismiss = { playlistToRename = null },
+            onConfirm = { newName ->
+                playlistToRename = null
+                onRenamePlaylist(pl.id, newName)
+            }
+        )
+    }
+
+    playlistToDelete?.let { pl ->
+        GlassConfirmDialog(
+            title = "Delete \"${pl.name}\"?",
+            message = "Removes the playlist only. Your saved videos and photos stay untouched.",
+            confirmLabel = "Delete",
+            isDestructive = true,
+            onCancel = { playlistToDelete = null },
+            onConfirm = {
+                playlistToDelete = null
+                onDeletePlaylist(pl.id)
+            }
+        )
     }
 
     exportConfirmReel?.let { reel ->

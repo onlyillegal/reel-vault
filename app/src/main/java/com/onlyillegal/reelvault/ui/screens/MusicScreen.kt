@@ -33,9 +33,12 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.Favorite
 import androidx.compose.material.icons.rounded.FavoriteBorder
 import androidx.compose.material.icons.rounded.GraphicEq
@@ -45,10 +48,12 @@ import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.PlaylistAdd
 import androidx.compose.material.icons.rounded.QueueMusic
 import androidx.compose.material.icons.rounded.Repeat
 import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
@@ -77,6 +82,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.TextStyle
@@ -87,11 +93,21 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.media3.common.Player
 import coil.compose.AsyncImage
+import com.onlyillegal.reelvault.data.db.PlaylistEntity
+import com.onlyillegal.reelvault.data.db.PlaylistItemCrossRef
 import com.onlyillegal.reelvault.data.db.ReelEntity
+import com.onlyillegal.reelvault.data.share.SharePackCodec
+import com.onlyillegal.reelvault.ui.components.AddToPlaylistSheet
+import com.onlyillegal.reelvault.ui.components.CreateOrRenamePlaylistDialog
 import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
+import com.onlyillegal.reelvault.ui.components.MediaSortOption
+import com.onlyillegal.reelvault.ui.components.RenameAndTagsDialog
+import com.onlyillegal.reelvault.ui.components.SortDropdownChip
+import com.onlyillegal.reelvault.ui.components.TagChipsRow
+import com.onlyillegal.reelvault.ui.components.sortMediaItems
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import java.io.File
 import java.text.DateFormat
@@ -120,110 +136,204 @@ fun MusicScreen(
     onShufflePlay: (queue: List<ReelEntity>) -> Unit,
     onDeleteTrack: (ReelEntity) -> Unit,
     onCopyLink: (String) -> Unit,
-    onToggleFavorite: (ReelEntity) -> Unit = {}
+    onToggleFavorite: (ReelEntity) -> Unit = {},
+    playlists: List<PlaylistEntity> = emptyList(),
+    playlistCrossRefs: List<PlaylistItemCrossRef> = emptyList(),
+    onCreatePlaylist: (name: String) -> Unit = {},
+    onRenamePlaylist: (playlistId: String, newName: String) -> Unit = { _, _ -> },
+    onDeletePlaylist: (playlistId: String) -> Unit = {},
+    onAddToPlaylist: (playlistId: String, reelIds: List<String>) -> Unit = { _, _ -> },
+    onRenameAndTags: (id: String, title: String, tags: String) -> Unit = { _, _, _ -> },
+    onBatchDelete: (List<ReelEntity>) -> Unit = {}
 ) {
+    val context = LocalContext.current
     val config = LocalGlassConfig.current
     val clipboard = LocalClipboardManager.current
     val haptics = LocalHapticFeedback.current
 
     var activePill by remember { mutableStateOf(MusicFilterPill.ALL) }
+    var sortOption by remember { mutableStateOf(MediaSortOption.NEWEST) }
+    var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
     var searchExpanded by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var menuTrack by remember { mutableStateOf<ReelEntity?>(null) }
     var infoTrack by remember { mutableStateOf<ReelEntity?>(null) }
     var deleteConfirmTrack by remember { mutableStateOf<ReelEntity?>(null) }
+    var renameTagsTrack by remember { mutableStateOf<ReelEntity?>(null) }
 
-    val filteredTracks = remember(tracks, activePill, searchQuery) {
+    var selectedIds by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var showBatchDeleteConfirm by remember { mutableStateOf(false) }
+    var showCreatePlaylistDialog by remember { mutableStateOf(false) }
+    var playlistMenuTarget by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var playlistToRename by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var playlistToDelete by remember { mutableStateOf<PlaylistEntity?>(null) }
+    var addToPlaylistIds by remember { mutableStateOf<List<String>?>(null) }
+
+    val selectedPlaylistReelIds = remember(selectedPlaylistId, playlistCrossRefs) {
+        val pid = selectedPlaylistId ?: return@remember null
+        playlistCrossRefs.filter { it.playlistId == pid }.map { it.reelId }.toSet()
+    }
+
+    val filteredTracks = remember(tracks, activePill, searchQuery, selectedPlaylistReelIds, sortOption) {
+        val byPlaylist = if (selectedPlaylistReelIds != null) {
+            tracks.filter { it.id in selectedPlaylistReelIds }
+        } else {
+            tracks
+        }
         val byPill = when (activePill) {
-            MusicFilterPill.ALL -> tracks
-            MusicFilterPill.FAVORITES -> tracks.filter { it.isFavorite }
-            MusicFilterPill.RECENT -> tracks.sortedByDescending { it.createdAt }.take(25)
-            MusicFilterPill.YOUTUBE -> tracks.filter {
+            MusicFilterPill.ALL -> byPlaylist
+            MusicFilterPill.FAVORITES -> byPlaylist.filter { it.isFavorite }
+            MusicFilterPill.RECENT -> byPlaylist.sortedByDescending { it.createdAt }.take(25)
+            MusicFilterPill.YOUTUBE -> byPlaylist.filter {
                 it.platform.equals("YouTube", true) ||
                     it.sourceUrl.contains("youtube.com", true) ||
                     it.sourceUrl.contains("youtu.be", true)
             }
-            MusicFilterPill.INSTAGRAM -> tracks.filter {
+            MusicFilterPill.INSTAGRAM -> byPlaylist.filter {
                 it.platform.equals("Instagram", true) ||
                     it.sourceUrl.contains("instagram.com", true) ||
                     it.sourceUrl.contains("instagr.am", true)
             }
-            MusicFilterPill.REDDIT -> tracks.filter {
+            MusicFilterPill.REDDIT -> byPlaylist.filter {
                 it.platform.equals("Reddit", true) ||
                     it.sourceUrl.contains("reddit.com", true) ||
                     it.sourceUrl.contains("redd.it", true)
             }
         }
         val q = searchQuery.trim().lowercase()
-        if (q.isEmpty()) {
+        val matched = if (q.isEmpty()) {
             byPill
         } else {
             byPill.filter {
                 it.title.lowercase().contains(q) ||
                     it.platform.lowercase().contains(q) ||
-                    it.sourceUrl.lowercase().contains(q)
+                    it.sourceUrl.lowercase().contains(q) ||
+                    it.tags.lowercase().contains(q)
             }
         }
+        sortMediaItems(matched, sortOption)
     }
 
+    val selectionMode = selectedIds.isNotEmpty()
     val gridPages = remember(filteredTracks) { filteredTracks.chunked(9) }
-    val bottomContentPadding = if (hasMiniPlayer) 168.dp else 104.dp
+    val bottomContentPadding = when {
+        selectionMode && hasMiniPlayer -> 226.dp
+        selectionMode -> 168.dp
+        hasMiniPlayer -> 168.dp
+        else -> 104.dp
+    }
 
-    Column(
+    BackHandler(enabled = selectionMode) {
+        selectedIds = emptySet()
+    }
+
+    Box(
         modifier = Modifier
             .fillMaxSize()
             .background(config.canvasColor)
-            .statusBarsPadding()
     ) {
-        // Header: Title + Search toggle
-        Row(
+        Column(
             modifier = Modifier
-                .fillMaxWidth()
-                .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.SpaceBetween
+                .fillMaxSize()
+                .statusBarsPadding()
         ) {
-            Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = "Music",
-                    style = MaterialTheme.typography.headlineLarge,
-                    color = VaultColors.TextPrimary
-                )
-                Text(
-                    text = if (filteredTracks.size == 1) "1 track" else "${filteredTracks.size} tracks",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = VaultColors.TextSecondary
-                )
-            }
-            Row(
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(2.dp)
-            ) {
-                if (filteredTracks.isNotEmpty()) {
-                    IconButton(onClick = { onShufflePlay(filteredTracks) }) {
-                        Icon(
-                            imageVector = Icons.Rounded.Shuffle,
-                            contentDescription = "Shuffle Play",
-                            tint = VaultColors.TextPrimary,
-                            modifier = Modifier.size(22.dp)
+            // Header: Title + Search toggle (or Multi-select header)
+            if (selectionMode) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 12.dp, end = 16.dp, top = 12.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(onClick = { selectedIds = emptySet() }) {
+                            Icon(
+                                imageVector = Icons.Rounded.Close,
+                                contentDescription = "Cancel selection",
+                                tint = VaultColors.TextPrimary
+                            )
+                        }
+                        Text(
+                            text = "${selectedIds.size} selected",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VaultColors.TextPrimary
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Text(
+                            text = "All",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MusicAccent,
+                            modifier = Modifier.clickable {
+                                selectedIds = filteredTracks.map { it.id }.toSet()
+                            }
+                        )
+                        Text(
+                            text = "None",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = VaultColors.TextSecondary,
+                            modifier = Modifier.clickable { selectedIds = emptySet() }
                         )
                     }
                 }
-                IconButton(
-                    onClick = {
-                        searchExpanded = !searchExpanded
-                        if (!searchExpanded) searchQuery = ""
-                    }
+            } else {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(start = 20.dp, end = 12.dp, top = 12.dp, bottom = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Icon(
-                        imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
-                        contentDescription = if (searchExpanded) "Close search" else "Search",
-                        tint = VaultColors.TextPrimary,
-                        modifier = Modifier.size(23.dp)
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Music",
+                            style = MaterialTheme.typography.headlineLarge,
+                            color = VaultColors.TextPrimary
+                        )
+                        Text(
+                            text = if (filteredTracks.size == 1) "1 track" else "${filteredTracks.size} tracks",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VaultColors.TextSecondary
+                        )
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
+                        SortDropdownChip(
+                            selected = sortOption,
+                            onSelect = { sortOption = it }
+                        )
+                        if (filteredTracks.isNotEmpty()) {
+                            IconButton(onClick = { onShufflePlay(filteredTracks) }) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Shuffle,
+                                    contentDescription = "Shuffle Play",
+                                    tint = VaultColors.TextPrimary,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = {
+                                searchExpanded = !searchExpanded
+                                if (!searchExpanded) searchQuery = ""
+                            }
+                        ) {
+                            Icon(
+                                imageVector = if (searchExpanded) Icons.Rounded.Close else Icons.Rounded.Search,
+                                contentDescription = if (searchExpanded) "Close search" else "Search",
+                                tint = VaultColors.TextPrimary,
+                                modifier = Modifier.size(23.dp)
+                            )
+                        }
+                    }
                 }
             }
-        }
 
         // Collapsible Search Bar
         AnimatedVisibility(visible = searchExpanded) {
@@ -251,7 +361,7 @@ fun MusicScreen(
                     Box(modifier = Modifier.weight(1f)) {
                         if (searchQuery.isEmpty()) {
                             Text(
-                                text = "Search tracks, platforms…",
+                                text = "Search tracks, platforms, tags…",
                                 style = MaterialTheme.typography.bodyMedium,
                                 color = VaultColors.TextTertiary
                             )
@@ -317,7 +427,74 @@ fun MusicScreen(
             }
         }
 
-        Spacer(modifier = Modifier.height(8.dp))
+        // Custom playlists row: "+ Playlist" + category-scoped playlist filter pills (long-press to rename/delete)
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 4.dp),
+            horizontalArrangement = Arrangement.spacedBy(7.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Row(
+                modifier = Modifier
+                    .clip(RoundedCornerShape(14.dp))
+                    .background(Color.White.copy(alpha = 0.06f))
+                    .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
+                    .clickable { showCreatePlaylistDialog = true }
+                    .padding(horizontal = 10.dp, vertical = 5.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(3.dp)
+            ) {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "New playlist",
+                    tint = MusicAccent,
+                    modifier = Modifier.size(14.dp)
+                )
+                Text(
+                    text = "Playlist",
+                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                    color = VaultColors.TextPrimary
+                )
+            }
+            playlists.forEach { playlist ->
+                val isSelected = selectedPlaylistId == playlist.id
+                Box(
+                    modifier = Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            if (isSelected) MusicAccent else Color.White.copy(alpha = 0.07f)
+                        )
+                        .border(
+                            width = 1.dp,
+                            color = if (isSelected) Color.Transparent else config.defaultBorderColor,
+                            shape = RoundedCornerShape(14.dp)
+                        )
+                        .combinedClickable(
+                            onClick = {
+                                selectedPlaylistId = if (isSelected) null else playlist.id
+                            },
+                            onLongClick = {
+                                haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                playlistMenuTarget = playlist
+                            }
+                        )
+                        .padding(horizontal = 11.dp, vertical = 5.dp)
+                ) {
+                    Text(
+                        text = playlist.name,
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                        fontWeight = if (isSelected) FontWeight.SemiBold else FontWeight.Medium,
+                        color = if (isSelected) Color.Black else VaultColors.TextPrimary,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+
+        Spacer(modifier = Modifier.height(6.dp))
 
         if (filteredTracks.isEmpty()) {
             Box(
@@ -340,6 +517,7 @@ fun MusicScreen(
                     Text(
                         text = when {
                             tracks.isEmpty() -> "No music saved yet"
+                            selectedPlaylistId != null -> "Playlist is empty"
                             activePill == MusicFilterPill.FAVORITES -> "No favorite tracks yet"
                             else -> "No matching tracks"
                         },
@@ -349,6 +527,7 @@ fun MusicScreen(
                     Text(
                         text = when {
                             tracks.isEmpty() -> "Paste or share a link to Music to extract audio"
+                            selectedPlaylistId != null -> "Use ⋮ → Add to playlist or long-press tracks"
                             activePill == MusicFilterPill.FAVORITES -> "Mark songs as Favorite from the ⋮ menu"
                             else -> "Try another filter or search query"
                         },
@@ -397,6 +576,7 @@ fun MusicScreen(
                                         rowItems.forEachIndexed { colIdx, track ->
                                             val globalIdx = baseIndex + rowIdx * 3 + colIdx
                                             val isCurrent = currentTrack?.id == track.id
+                                            val isSelected = track.id in selectedIds
                                             Box(
                                                 modifier = Modifier
                                                     .weight(1f)
@@ -404,15 +584,33 @@ fun MusicScreen(
                                                     .clip(RoundedCornerShape(10.dp))
                                                     .background(MusicSurfaceCard)
                                                     .border(
-                                                        width = if (isCurrent) 1.5.dp else 0.5.dp,
-                                                        color = if (isCurrent) MusicAccent else Color.White.copy(alpha = 0.08f),
+                                                        width = if (isSelected || isCurrent) 2.dp else 0.5.dp,
+                                                        color = when {
+                                                            isSelected -> Color.White
+                                                            isCurrent -> MusicAccent
+                                                            else -> Color.White.copy(alpha = 0.08f)
+                                                        },
                                                         shape = RoundedCornerShape(10.dp)
                                                     )
                                                     .combinedClickable(
-                                                        onClick = { onPlayTrack(filteredTracks, globalIdx) },
+                                                        onClick = {
+                                                            if (selectionMode) {
+                                                                selectedIds = if (isSelected) {
+                                                                    selectedIds - track.id
+                                                                } else {
+                                                                    selectedIds + track.id
+                                                                }
+                                                            } else {
+                                                                onPlayTrack(filteredTracks, globalIdx)
+                                                            }
+                                                        },
                                                         onLongClick = {
                                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                            menuTrack = track
+                                                            selectedIds = if (isSelected) {
+                                                                selectedIds - track.id
+                                                            } else {
+                                                                selectedIds + track.id
+                                                            }
                                                         }
                                                     )
                                             ) {
@@ -437,7 +635,18 @@ fun MusicScreen(
                                                             )
                                                         )
                                                 )
-                                                if (isCurrent) {
+                                                if (isSelected) {
+                                                    Icon(
+                                                        imageVector = Icons.Rounded.CheckCircle,
+                                                        contentDescription = "Selected",
+                                                        tint = Color.White,
+                                                        modifier = Modifier
+                                                            .align(Alignment.TopEnd)
+                                                            .padding(5.dp)
+                                                            .size(20.dp)
+                                                            .background(Color.Black.copy(alpha = 0.55f), CircleShape)
+                                                    )
+                                                } else if (isCurrent) {
                                                     Box(
                                                         modifier = Modifier
                                                             .align(Alignment.TopEnd)
@@ -511,8 +720,13 @@ fun MusicScreen(
                         horizontalArrangement = Arrangement.SpaceBetween
                     ) {
                         Column {
+                            val activePlaylistName = playlists.firstOrNull { it.id == selectedPlaylistId }?.name
                             Text(
-                                text = if (activePill == MusicFilterPill.ALL) "Quick picks & songs" else activePill.label,
+                                text = when {
+                                    activePlaylistName != null -> activePlaylistName
+                                    activePill == MusicFilterPill.ALL -> "Quick picks & songs"
+                                    else -> activePill.label
+                                },
                                 style = MaterialTheme.typography.titleMedium.copy(
                                     fontSize = 18.sp,
                                     fontWeight = FontWeight.Bold
@@ -550,22 +764,84 @@ fun MusicScreen(
                     }
                 }
 
-                // Compact song rows with overflow menu
+                // Compact song rows with overflow menu & long-press multi-select
                 itemsIndexed(filteredTracks, key = { _, item -> item.id }) { index, track ->
                     val isCurrent = currentTrack?.id == track.id
+                    val isSelected = track.id in selectedIds
                     MusicTrackRow(
                         track = track,
                         isCurrent = isCurrent,
                         isPlaying = isCurrent && isPlaying,
-                        onClick = { onPlayTrack(filteredTracks, index) },
+                        isSelected = isSelected,
+                        onClick = {
+                            if (selectionMode) {
+                                selectedIds = if (isSelected) selectedIds - track.id else selectedIds + track.id
+                            } else {
+                                onPlayTrack(filteredTracks, index)
+                            }
+                        },
+                        onLongClick = {
+                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                            selectedIds = if (isSelected) selectedIds - track.id else selectedIds + track.id
+                        },
                         onMenuClick = { menuTrack = track }
+                    )
+                }
+            }
+        }
+        }
+
+        // Floating batch action bar above mini-player / bottom dock when multi-selecting
+        if (selectionMode) {
+            val selectedTracks = tracks.filter { it.id in selectedIds }
+            val batchBottomPadding = if (hasMiniPlayer) 156.dp else 94.dp
+            LiquidGlassSurface(
+                modifier = Modifier
+                    .align(Alignment.BottomCenter)
+                    .padding(bottom = batchBottomPadding, start = 16.dp, end = 16.dp)
+                    .fillMaxWidth(),
+                shape = RoundedCornerShape(22.dp),
+                fillColor = VaultColors.GlassFillStrong,
+                borderColor = config.specularBorderColor
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    BatchMusicAction(
+                        icon = Icons.Rounded.PlaylistAdd,
+                        label = "Playlist",
+                        tint = VaultColors.TextPrimary,
+                        onClick = { addToPlaylistIds = selectedTracks.map { it.id } }
+                    )
+                    BatchMusicAction(
+                        icon = Icons.Rounded.Share,
+                        label = "Share Code",
+                        tint = VaultColors.TextPrimary,
+                        onClick = {
+                            if (selectedTracks.isNotEmpty()) {
+                                val code = SharePackCodec.encode(selectedTracks)
+                                SharePackCodec.copyAndShare(context, code, selectedTracks.size)
+                                onCopyLink("Pack code copied (${selectedTracks.size})")
+                                selectedIds = emptySet()
+                            }
+                        }
+                    )
+                    BatchMusicAction(
+                        icon = Icons.Rounded.DeleteOutline,
+                        label = "Delete",
+                        tint = VaultColors.SubtleDanger,
+                        onClick = { showBatchDeleteConfirm = true }
                     )
                 }
             }
         }
     }
 
-    // Track Action Sheet (Info, Favorite, Copy Link, Delete)
+    // Track Action Sheet (Info, Favorite, Rename & Tags, Add to playlist, Copy Link, Delete)
     menuTrack?.let { track ->
         ModalBottomSheet(
             onDismissRequest = { menuTrack = null },
@@ -628,6 +904,24 @@ fun MusicScreen(
                     }
                 )
                 SheetActionRow(
+                    icon = Icons.Rounded.Edit,
+                    label = "Rename & Tags",
+                    tint = VaultColors.TextPrimary,
+                    onClick = {
+                        menuTrack = null
+                        renameTagsTrack = track
+                    }
+                )
+                SheetActionRow(
+                    icon = Icons.Rounded.PlaylistAdd,
+                    label = "Add to playlist",
+                    tint = VaultColors.TextPrimary,
+                    onClick = {
+                        menuTrack = null
+                        addToPlaylistIds = listOf(track.id)
+                    }
+                )
+                SheetActionRow(
                     icon = Icons.Rounded.ContentCopy,
                     label = "Copy Link",
                     tint = VaultColors.TextPrimary,
@@ -675,6 +969,7 @@ fun MusicScreen(
                     color = VaultColors.TextPrimary
                 )
                 TrackInfoLine("Title", track.title)
+                TagChipsRow(track.tags)
                 TrackInfoLine("Platform", track.platform)
                 TrackInfoLine("Duration", FormatUtils.formatDuration(track.durationMs))
                 TrackInfoLine("Size", FormatUtils.formatBytes(track.fileSizeBytes))
@@ -683,6 +978,133 @@ fun MusicScreen(
                 Spacer(modifier = Modifier.height(10.dp))
             }
         }
+    }
+
+    renameTagsTrack?.let { track ->
+        RenameAndTagsDialog(
+            initialTitle = track.title,
+            initialTags = track.tags,
+            onDismiss = { renameTagsTrack = null },
+            onSave = { newTitle, newTags ->
+                renameTagsTrack = null
+                onRenameAndTags(track.id, newTitle, newTags)
+            }
+        )
+    }
+
+    if (showCreatePlaylistDialog) {
+        CreateOrRenamePlaylistDialog(
+            title = "New Playlist",
+            confirmLabel = "Create",
+            onDismiss = { showCreatePlaylistDialog = false },
+            onConfirm = { name ->
+                showCreatePlaylistDialog = false
+                onCreatePlaylist(name)
+            }
+        )
+    }
+
+    playlistMenuTarget?.let { playlist ->
+        ModalBottomSheet(
+            onDismissRequest = { playlistMenuTarget = null },
+            sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true),
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(bottom = 16.dp)
+            ) {
+                Text(
+                    text = playlist.name,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = VaultColors.TextPrimary,
+                    modifier = Modifier.padding(horizontal = 20.dp, vertical = 12.dp)
+                )
+                HorizontalDivider(color = VaultColors.GlassBorder)
+                SheetActionRow(
+                    icon = Icons.Rounded.Edit,
+                    label = "Rename playlist",
+                    tint = VaultColors.TextPrimary,
+                    onClick = {
+                        playlistMenuTarget = null
+                        playlistToRename = playlist
+                    }
+                )
+                SheetActionRow(
+                    icon = Icons.Rounded.DeleteOutline,
+                    label = "Delete playlist (keep tracks)",
+                    tint = VaultColors.SubtleDanger,
+                    onClick = {
+                        playlistMenuTarget = null
+                        playlistToDelete = playlist
+                    }
+                )
+            }
+        }
+    }
+
+    playlistToRename?.let { playlist ->
+        CreateOrRenamePlaylistDialog(
+            title = "Rename Playlist",
+            initialName = playlist.name,
+            confirmLabel = "Save",
+            onDismiss = { playlistToRename = null },
+            onConfirm = { newName ->
+                playlistToRename = null
+                onRenamePlaylist(playlist.id, newName)
+            }
+        )
+    }
+
+    playlistToDelete?.let { playlist ->
+        GlassConfirmDialog(
+            title = "Delete playlist?",
+            message = "Removes \"${playlist.name}\" without deleting any saved tracks.",
+            confirmLabel = "Delete",
+            isDestructive = true,
+            onCancel = { playlistToDelete = null },
+            onConfirm = {
+                if (selectedPlaylistId == playlist.id) selectedPlaylistId = null
+                playlistToDelete = null
+                onDeletePlaylist(playlist.id)
+            }
+        )
+    }
+
+    addToPlaylistIds?.let { ids ->
+        AddToPlaylistSheet(
+            playlists = playlists,
+            itemCount = ids.size,
+            onDismiss = { addToPlaylistIds = null },
+            onSelectPlaylist = { playlist ->
+                addToPlaylistIds = null
+                selectedIds = emptySet()
+                onAddToPlaylist(playlist.id, ids)
+            },
+            onRequestCreateNew = {
+                addToPlaylistIds = null
+                showCreatePlaylistDialog = true
+            }
+        )
+    }
+
+    if (showBatchDeleteConfirm) {
+        val selectedTracks = tracks.filter { it.id in selectedIds }
+        GlassConfirmDialog(
+            title = "Delete ${selectedTracks.size} tracks?",
+            message = "Selected tracks will be permanently removed from Music.",
+            confirmLabel = "Delete",
+            isDestructive = true,
+            onCancel = { showBatchDeleteConfirm = false },
+            onConfirm = {
+                showBatchDeleteConfirm = false
+                selectedIds = emptySet()
+                onBatchDelete(selectedTracks)
+            }
+        )
     }
 
     deleteConfirmTrack?.let { track ->
@@ -700,26 +1122,51 @@ fun MusicScreen(
     }
 }
 
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun MusicTrackRow(
     track: ReelEntity,
     isCurrent: Boolean,
     isPlaying: Boolean,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
+    onLongClick: () -> Unit = {},
     onMenuClick: () -> Unit
 ) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clickable(onClick = onClick)
+            .background(if (isSelected) Color.White.copy(alpha = 0.08f) else Color.Transparent)
+            .combinedClickable(
+                onClick = onClick,
+                onLongClick = onLongClick
+            )
             .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
         verticalAlignment = Alignment.CenterVertically
     ) {
-        MusicCoverArt(
-            thumbPath = track.thumbPath,
-            size = 52.dp,
-            cornerRadius = 8.dp
-        )
+        Box {
+            MusicCoverArt(
+                thumbPath = track.thumbPath,
+                size = 52.dp,
+                cornerRadius = 8.dp,
+                modifier = if (isSelected) {
+                    Modifier.border(2.dp, Color.White, RoundedCornerShape(8.dp))
+                } else {
+                    Modifier
+                }
+            )
+            if (isSelected) {
+                Icon(
+                    imageVector = Icons.Rounded.CheckCircle,
+                    contentDescription = "Selected",
+                    tint = Color.White,
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .size(18.dp)
+                        .background(Color.Black.copy(alpha = 0.6f), CircleShape)
+                )
+            }
+        }
         Spacer(modifier = Modifier.width(12.dp))
         Column(modifier = Modifier.weight(1f)) {
             Text(
@@ -759,6 +1206,35 @@ private fun MusicTrackRow(
                 modifier = Modifier.size(20.dp)
             )
         }
+    }
+}
+
+@Composable
+private fun BatchMusicAction(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    label: String,
+    tint: Color,
+    onClick: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(12.dp))
+            .clickable(onClick = onClick)
+            .padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalAlignment = Alignment.CenterHorizontally
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = label,
+            tint = tint,
+            modifier = Modifier.size(20.dp)
+        )
+        Spacer(modifier = Modifier.height(2.dp))
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+            color = tint
+        )
     }
 }
 

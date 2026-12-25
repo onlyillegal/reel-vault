@@ -33,8 +33,12 @@ data class ReelEntity(
     val carouselPaths: String = "",
     val width: Int = 0,
     val height: Int = 0,
-    val lastPositionMs: Long = 0L
+    val lastPositionMs: Long = 0L,
+    val tags: String = ""
 ) {
+    fun tagList(): List<String> =
+        tags.split(',').map { it.trim() }.filter { it.isNotBlank() }
+
     fun allMediaPaths(): List<String> {
         return if (carouselPaths.isNotBlank()) {
             carouselPaths.split('|').filter { it.isNotBlank() }

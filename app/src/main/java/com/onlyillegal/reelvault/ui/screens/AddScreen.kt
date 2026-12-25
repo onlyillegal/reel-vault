@@ -82,6 +82,8 @@ import com.onlyillegal.reelvault.data.db.DownloadStatus
 import com.onlyillegal.reelvault.data.db.DownloadTaskEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.data.extractor.UrlUtils
+import com.onlyillegal.reelvault.data.share.SharePackCodec
+import com.onlyillegal.reelvault.data.share.SharePackItem
 import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
@@ -94,7 +96,8 @@ fun AddScreen(
     onOpenBrowser: () -> Unit,
     onRetry: (DownloadTaskEntity) -> Unit,
     onDismiss: (DownloadTaskEntity) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onImportPack: (items: List<SharePackItem>, overrideCategory: VaultCategory?) -> Unit = { _, _ -> }
 ) {
     val config = LocalGlassConfig.current
     val clipboard = LocalClipboardManager.current
@@ -106,6 +109,7 @@ fun AddScreen(
     var urlText by remember { mutableStateOf("") }
     var requestFocusTick by remember { mutableStateOf(0) }
     var logTask by remember { mutableStateOf<DownloadTaskEntity?>(null) }
+    var pendingPackItems by remember { mutableStateOf<List<SharePackItem>?>(null) }
 
     LaunchedEffect(requestFocusTick) {
         if (requestFocusTick > 0 && inputVisible) {
@@ -116,11 +120,33 @@ fun AddScreen(
         }
     }
 
+    val detectedPackCode = remember(urlText) { SharePackCodec.extractPackCode(urlText) }
     val isUrlValid = UrlUtils.extractFirstUrl(urlText) != null
+
+    fun openPackPreview(rawCode: String): Boolean {
+        return SharePackCodec.decode(rawCode).fold(
+            onSuccess = { items ->
+                pendingPackItems = items
+                keyboard?.hide()
+                true
+            },
+            onFailure = { err ->
+                onShowMessage(err.message ?: "Invalid pack code")
+                false
+            }
+        )
+    }
 
     fun triggerAddLink() {
         haptics.performHapticFeedback(HapticFeedbackType.LongPress)
         val clip = clipboard.getText()?.text
+        val packCode = SharePackCodec.extractPackCode(clip)
+        if (packCode != null) {
+            urlText = packCode
+            inputVisible = true
+            openPackPreview(packCode)
+            return
+        }
         val foundUrl = UrlUtils.extractFirstUrl(clip)
         if (foundUrl != null) {
             urlText = foundUrl
@@ -132,6 +158,10 @@ fun AddScreen(
     }
 
     fun submitCategory(category: VaultCategory) {
+        if (detectedPackCode != null) {
+            openPackPreview(detectedPackCode)
+            return
+        }
         val cleaned = UrlUtils.extractFirstUrl(urlText)
         if (cleaned == null) {
             onShowMessage("Paste a valid link first")
@@ -340,7 +370,24 @@ fun AddScreen(
                     Spacer(modifier = Modifier.height(10.dp))
 
                     val extractedPreviewUrl = UrlUtils.extractFirstUrl(urlText)
-                    if (extractedPreviewUrl != null && UrlUtils.isYouTubePlaylistUrl(extractedPreviewUrl)) {
+                    if (detectedPackCode != null) {
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(bottom = 8.dp)
+                                .clickable { openPackPreview(detectedPackCode) },
+                            shape = RoundedCornerShape(14.dp),
+                            fillColor = VaultColors.GlassFillStrong,
+                            borderColor = config.specularBorderColor
+                        ) {
+                            Text(
+                                text = "RV1 Pack Code detected · Tap to preview & import",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VaultColors.TextPrimary,
+                                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)
+                            )
+                        }
+                    } else if (extractedPreviewUrl != null && UrlUtils.isYouTubePlaylistUrl(extractedPreviewUrl)) {
                         Text(
                             text = if (UrlUtils.isMusicYouTubeUrl(extractedPreviewUrl)) {
                                 "YouTube Music playlist · defaults to Music"
@@ -561,6 +608,178 @@ fun AddScreen(
                 }
             }
         }
+    }
+
+    // RV1 Share Pack Preview & Import Dialog
+    pendingPackItems?.let { items ->
+        Dialog(
+            onDismissRequest = { pendingPackItems = null },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black.copy(alpha = 0.72f))
+                    .clickable(onClick = { pendingPackItems = null }),
+                contentAlignment = Alignment.Center
+            ) {
+                LiquidGlassSurface(
+                    modifier = Modifier
+                        .padding(horizontal = 22.dp)
+                        .fillMaxWidth()
+                        .clickable(enabled = false) {},
+                    shape = RoundedCornerShape(24.dp),
+                    fillColor = VaultColors.GlassFillStrong,
+                    borderColor = config.specularBorderColor,
+                    blurRadiusPx = 0f
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(20.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Text(
+                            text = if (items.size == 1) "Import 1 item from pack?" else "Import ${items.size} items from pack?",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = VaultColors.TextPrimary
+                        )
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(160.dp)
+                                .background(Color(0xFF0A0A0C), RoundedCornerShape(14.dp))
+                                .border(1.dp, config.defaultBorderColor, RoundedCornerShape(14.dp))
+                                .verticalScroll(rememberScrollState())
+                                .padding(12.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            items.take(12).forEach { packItem ->
+                                Text(
+                                    text = "• ${packItem.title} (${packItem.category.name})",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = VaultColors.TextSecondary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            if (items.size > 12) {
+                                Text(
+                                    text = "+${items.size - 12} more items",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    color = VaultColors.TextTertiary
+                                )
+                            }
+                        }
+                        Text(
+                            text = "Duplicates already in your vault will be skipped.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VaultColors.TextTertiary
+                        )
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PackImportTargetButton(
+                                label = "Keep original",
+                                primary = true,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    pendingPackItems = null
+                                    urlText = ""
+                                    inputVisible = false
+                                    onImportPack(items, null)
+                                }
+                            )
+                            PackImportTargetButton(
+                                label = "Vault",
+                                primary = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    pendingPackItems = null
+                                    urlText = ""
+                                    inputVisible = false
+                                    onImportPack(items, VaultCategory.SFW)
+                                }
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            PackImportTargetButton(
+                                label = "Private",
+                                primary = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    pendingPackItems = null
+                                    urlText = ""
+                                    inputVisible = false
+                                    onImportPack(items, VaultCategory.NSFW)
+                                }
+                            )
+                            PackImportTargetButton(
+                                label = "Music",
+                                primary = false,
+                                modifier = Modifier.weight(1f),
+                                onClick = {
+                                    pendingPackItems = null
+                                    urlText = ""
+                                    inputVisible = false
+                                    onImportPack(items, VaultCategory.MUSIC)
+                                }
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { pendingPackItems = null }
+                                .padding(vertical = 6.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text(
+                                text = "Cancel",
+                                style = MaterialTheme.typography.labelMedium,
+                                color = VaultColors.TextSecondary
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun PackImportTargetButton(
+    label: String,
+    primary: Boolean,
+    modifier: Modifier = Modifier,
+    onClick: () -> Unit
+) {
+    Box(
+        modifier = modifier
+            .height(42.dp)
+            .background(
+                if (primary) Color(0xE6FFFFFF) else Color.White.copy(alpha = 0.08f),
+                RoundedCornerShape(12.dp)
+            )
+            .border(
+                width = 1.dp,
+                color = if (primary) Color.Transparent else VaultColors.GlassBorder,
+                shape = RoundedCornerShape(12.dp)
+            )
+            .clickable(onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            style = MaterialTheme.typography.labelMedium,
+            fontWeight = FontWeight.SemiBold,
+            color = if (primary) VaultColors.PitchBlack else VaultColors.TextPrimary,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
     }
 }
 

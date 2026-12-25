@@ -14,6 +14,8 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import com.onlyillegal.reelvault.data.db.MediaType
+import com.onlyillegal.reelvault.data.db.PlaylistDao
+import com.onlyillegal.reelvault.data.db.ReelDao
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import kotlinx.coroutines.Dispatchers
@@ -30,12 +32,20 @@ data class StorageUsage(
     val nsfwBytes: Long,
     val nsfwVideoCount: Int,
     val nsfwPhotoCount: Int,
+    val musicBytes: Long = 0L,
+    val musicTrackCount: Int = 0,
     val tempBytes: Long
 ) {
     val sfwCount: Int get() = sfwVideoCount + sfwPhotoCount
     val nsfwCount: Int get() = nsfwVideoCount + nsfwPhotoCount
-    val totalBytes: Long get() = sfwBytes + nsfwBytes + tempBytes
+    val totalBytes: Long get() = sfwBytes + nsfwBytes + musicBytes + tempBytes
 }
+
+data class OrphanCleanupResult(
+    val deletedFiles: Int,
+    val removedRows: Int,
+    val freedBytes: Long
+)
 
 /**
  * Manages strictly gallery-invisible app-private storage inside filesDir/vault/.
@@ -192,9 +202,11 @@ class VaultStorageManager(private val context: Context) {
     suspend fun calculateStorageUsage(): StorageUsage = withContext(Dispatchers.IO) {
         val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v")
         val photoExts = setOf("jpg", "jpeg", "png", "webp", "heic", "gif")
+        val audioExts = setOf("m4a", "mp3", "aac", "ogg", "opus", "flac", "wav", "weba")
 
         val sfwFiles = sfwDir.listFiles { f -> f.isFile } ?: emptyArray()
         val nsfwFiles = nsfwDir.listFiles { f -> f.isFile } ?: emptyArray()
+        val musicFiles = musicDir.listFiles { f -> f.isFile } ?: emptyArray()
 
         StorageUsage(
             sfwBytes = directorySize(sfwDir),
@@ -203,7 +215,69 @@ class VaultStorageManager(private val context: Context) {
             nsfwBytes = directorySize(nsfwDir),
             nsfwVideoCount = nsfwFiles.count { it.extension.lowercase() in videoExts },
             nsfwPhotoCount = nsfwFiles.count { it.extension.lowercase() in photoExts },
+            musicBytes = directorySize(musicDir),
+            musicTrackCount = musicFiles.count { it.extension.lowercase() in audioExts || it.name != ".nomedia" },
             tempBytes = directorySize(tempDir)
+        )
+    }
+
+    /**
+     * Removes unreferenced media/thumb files inside sfw/nsfw/music dirs and deletes Room rows
+     * whose underlying local media files are missing on disk.
+     */
+    suspend fun cleanOrphanedFiles(
+        reelDao: ReelDao,
+        playlistDao: PlaylistDao
+    ): OrphanCleanupResult = withContext(Dispatchers.IO) {
+        val allRows = reelDao.getAll()
+        val referenced = HashSet<String>(allRows.size * 3)
+        allRows.forEach { entity ->
+            entity.allMediaPaths().forEach { path ->
+                if (path.isNotBlank()) {
+                    referenced.add(path)
+                    runCatching { File(path).canonicalPath }.getOrNull()?.let { referenced.add(it) }
+                }
+            }
+            if (entity.thumbPath.isNotBlank()) {
+                referenced.add(entity.thumbPath)
+                runCatching { File(entity.thumbPath).canonicalPath }.getOrNull()?.let { referenced.add(it) }
+            }
+        }
+
+        var deletedFiles = 0
+        var freedBytes = 0L
+        listOf(sfwDir, nsfwDir, musicDir).forEach { root ->
+            if (!root.exists()) return@forEach
+            root.walkTopDown().filter { it.isFile && it.name != ".nomedia" }.forEach { file ->
+                val canon = runCatching { file.canonicalPath }.getOrDefault(file.absolutePath)
+                if (file.absolutePath !in referenced && canon !in referenced) {
+                    val size = file.length()
+                    if (runCatching { file.delete() }.getOrDefault(false)) {
+                        deletedFiles++
+                        freedBytes += size
+                    }
+                }
+            }
+        }
+
+        val missingIds = mutableListOf<String>()
+        allRows.forEach { entity ->
+            val anyExists = entity.allMediaPaths().any { path ->
+                path.isNotBlank() && File(path).let { it.exists() && it.length() > 0L }
+            }
+            if (!anyExists) {
+                missingIds.add(entity.id)
+            }
+        }
+        if (missingIds.isNotEmpty()) {
+            playlistDao.removeReelsFromAllPlaylists(missingIds)
+            reelDao.deleteByIds(missingIds)
+        }
+
+        OrphanCleanupResult(
+            deletedFiles = deletedFiles,
+            removedRows = missingIds.size,
+            freedBytes = freedBytes
         )
     }
 

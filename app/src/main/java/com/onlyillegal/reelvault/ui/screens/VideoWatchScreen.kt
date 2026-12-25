@@ -46,6 +46,7 @@ import androidx.compose.material.icons.rounded.BrightnessHigh
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Download
+import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FastRewind
 import androidx.compose.material.icons.rounded.Fullscreen
@@ -105,6 +106,8 @@ import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
+import com.onlyillegal.reelvault.ui.components.RenameAndTagsDialog
+import com.onlyillegal.reelvault.ui.components.TagChipsRow
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +143,7 @@ fun VideoWatchScreen(
     onMoveCategory: (ReelEntity) -> Unit,
     onDelete: (ReelEntity) -> Unit,
     onCopyLink: (String) -> Unit,
+    onRenameAndTags: (id: String, title: String, tags: String) -> Unit = { _, _, _ -> },
     onMarkWatched: (ReelEntity) -> Unit,
     onNsfwExportConfirmChange: (Boolean) -> Unit
 ) {
@@ -203,6 +207,7 @@ fun VideoWatchScreen(
     var showSpeedSheet by remember { mutableStateOf(false) }
     var showDeleteConfirm by remember { mutableStateOf(false) }
     var showExportConfirm by remember { mutableStateOf(false) }
+    var showRenameTagsDialog by remember { mutableStateOf(false) }
     var pendingResumeAppliedForId by remember { mutableStateOf<String?>(null) }
     var resetPositionOnDispose by remember { mutableStateOf(false) }
 
@@ -1146,6 +1151,14 @@ fun VideoWatchScreen(
                     }
                 )
                 WatchSheetItem(
+                    icon = Icons.Rounded.Edit,
+                    label = "Rename & Tags",
+                    onClick = {
+                        showMenuSheet = false
+                        showRenameTagsDialog = true
+                    }
+                )
+                WatchSheetItem(
                     icon = Icons.Rounded.ContentCopy,
                     label = "Copy Link",
                     onClick = {
@@ -1215,6 +1228,7 @@ fun VideoWatchScreen(
                     color = VaultColors.TextPrimary
                 )
                 WatchInfoRow("Title", activeVideo.title.ifBlank { "Untitled" })
+                TagChipsRow(activeVideo.tags)
                 WatchInfoRow("Platform", activeVideo.platform)
                 WatchInfoRow("Source URL", activeVideo.sourceUrl)
                 WatchInfoRow("File Size", FormatUtils.formatBytes(activeVideo.fileSizeBytes))
@@ -1223,6 +1237,18 @@ fun VideoWatchScreen(
                 Spacer(modifier = Modifier.height(12.dp))
             }
         }
+    }
+
+    if (showRenameTagsDialog) {
+        RenameAndTagsDialog(
+            initialTitle = activeVideo.title,
+            initialTags = activeVideo.tags,
+            onDismiss = { showRenameTagsDialog = false },
+            onSave = { newTitle, newTags ->
+                showRenameTagsDialog = false
+                onRenameAndTags(activeVideo.id, newTitle, newTags)
+            }
+        )
     }
 
     if (showExportConfirm) {

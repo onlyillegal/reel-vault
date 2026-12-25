@@ -25,12 +25,14 @@ import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Cookie
 import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.SaveAlt
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.SystemUpdateAlt
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material.icons.rounded.Upload
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -98,12 +100,16 @@ fun SettingsScreen(
     onSetAutoLockOnStop: (Boolean) -> Unit,
     onSetAlwaysSecureWindow: (Boolean) -> Unit,
     onClearTemp: () -> Unit,
+    onCleanOrphans: () -> Unit = {},
+    onExportBackup: () -> Unit = {},
+    onImportBackup: () -> Unit = {},
     onVerifyNukePrivate: (onVerified: () -> Unit) -> Unit,
     onNukeCategory: (VaultCategory) -> Unit
 ) {
     val config = LocalGlassConfig.current
     var showPasteCookiesDialog by remember { mutableStateOf(false) }
     var confirmNukeCategory by remember { mutableStateOf<VaultCategory?>(null) }
+    var confirmCleanOrphans by remember { mutableStateOf(false) }
 
     Box(
         modifier = Modifier
@@ -390,12 +396,16 @@ fun SettingsScreen(
                         }
                         if (storageUsage != null) {
                             StorageStatRow(
-                                label = "SFW (${storageUsage.sfwVideoCount} videos, ${storageUsage.sfwPhotoCount} photos)",
+                                label = "Vault (${storageUsage.sfwVideoCount} videos, ${storageUsage.sfwPhotoCount} photos)",
                                 value = FormatUtils.formatBytes(storageUsage.sfwBytes)
                             )
                             StorageStatRow(
-                                label = "Locked (${storageUsage.nsfwVideoCount} videos, ${storageUsage.nsfwPhotoCount} photos)",
+                                label = "Private (${storageUsage.nsfwVideoCount} videos, ${storageUsage.nsfwPhotoCount} photos)",
                                 value = FormatUtils.formatBytes(storageUsage.nsfwBytes)
+                            )
+                            StorageStatRow(
+                                label = "Music (${storageUsage.musicTrackCount} tracks)",
+                                value = FormatUtils.formatBytes(storageUsage.musicBytes)
                             )
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -431,21 +441,72 @@ fun SettingsScreen(
                         }
                         HorizontalDivider(color = config.defaultBorderColor)
                         Row(
-                            verticalAlignment = Alignment.CenterVertically
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(12.dp))
+                                .clickable { confirmCleanOrphans = true }
+                                .padding(vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
                         ) {
-                            Icon(
-                                imageVector = Icons.Rounded.CleaningServices,
-                                contentDescription = null,
-                                tint = VaultColors.TextTertiary,
-                                modifier = Modifier.size(15.dp)
-                            )
-                            Spacer(modifier = Modifier.width(8.dp))
-                            Text(
-                                text = "Original untouched exports save to Movies/ReelVault & Pictures/ReelVault.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VaultColors.TextTertiary
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.CleaningServices,
+                                    contentDescription = null,
+                                    tint = VaultColors.TextPrimary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Spacer(modifier = Modifier.width(10.dp))
+                                Column {
+                                    Text(
+                                        text = "Clean up orphaned files",
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        fontWeight = FontWeight.Medium,
+                                        color = VaultColors.TextPrimary
+                                    )
+                                    Text(
+                                        text = "Delete unreferenced files & missing DB rows",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = VaultColors.TextSecondary
+                                    )
+                                }
+                            }
                         }
+                        HorizontalDivider(color = config.defaultBorderColor)
+                        Text(
+                            text = "Original untouched exports save to Movies/ReelVault & Pictures/ReelVault.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VaultColors.TextTertiary
+                        )
+                    }
+                }
+            }
+            // 6b. LOCAL BACKUP & RESTORE (SAF JSON — no cookies exported)
+            item { SectionLabel("BACKUP & RESTORE") }
+            item {
+                LiquidGlassSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    fillColor = VaultColors.GlassFillSubtle,
+                    blurRadiusPx = 0f
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ActionRow(
+                            icon = Icons.Rounded.Upload,
+                            title = "Export Backup (JSON)",
+                            subtitle = "Save links, titles, tags, favorites & playlists (no cookies)",
+                            onClick = onExportBackup
+                        )
+                        HorizontalDivider(color = config.defaultBorderColor)
+                        ActionRow(
+                            icon = Icons.Rounded.Download,
+                            title = "Import Backup (JSON)",
+                            subtitle = "Merge playlists, tags & optionally queue missing links",
+                            onClick = onImportBackup
+                        )
                     }
                 }
             }
@@ -520,6 +581,19 @@ fun SettingsScreen(
             onConfirm = {
                 confirmNukeCategory = null
                 onNukeCategory(target)
+            }
+        )
+    }
+
+    if (confirmCleanOrphans) {
+        GlassConfirmDialog(
+            title = "Clean up orphaned files?",
+            message = "Deletes unreferenced media/thumbnail files in app-private storage and removes database rows whose local files are missing.",
+            confirmLabel = "Clean Up",
+            onCancel = { confirmCleanOrphans = false },
+            onConfirm = {
+                confirmCleanOrphans = false
+                onCleanOrphans()
             }
         )
     }

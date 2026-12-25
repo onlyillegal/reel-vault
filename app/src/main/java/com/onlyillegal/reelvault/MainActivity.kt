@@ -52,13 +52,20 @@ import androidx.fragment.app.FragmentActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
+import com.onlyillegal.reelvault.data.backup.BackupRestoreResult
+import com.onlyillegal.reelvault.data.backup.VaultBackupManager
 import com.onlyillegal.reelvault.data.db.MediaFilter
 import com.onlyillegal.reelvault.data.db.MediaType
+import com.onlyillegal.reelvault.data.db.PlaylistEntity
+import com.onlyillegal.reelvault.data.db.PlaylistItemCrossRef
 import com.onlyillegal.reelvault.data.db.ReelEntity
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.data.prefs.VaultSettings
+import com.onlyillegal.reelvault.data.share.SharePackItem
 import com.onlyillegal.reelvault.data.storage.StorageUsage
+import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.GlassConfig
+import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassDock
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
@@ -87,6 +94,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.UUID
 
 private sealed interface SectionViewMode {
     data object Grid : SectionViewMode
@@ -122,6 +133,7 @@ class MainActivity : FragmentActivity() {
 
         val app = application as ReelVaultApp
         val reelDao = app.database.reelDao()
+        val playlistDao = app.database.playlistDao()
         val taskDao = app.database.downloadTaskDao()
         val storage = app.storageManager
         val prefs = app.preferences
@@ -141,8 +153,15 @@ class MainActivity : FragmentActivity() {
                 val sfwAll by reelDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
                 val nsfwAll by reelDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
                 val musicAll by reelDao.observeByCategory(VaultCategory.MUSIC).collectAsState(emptyList())
+                val sfwPlaylists by playlistDao.observeByCategory(VaultCategory.SFW).collectAsState(emptyList())
+                val nsfwPlaylists by playlistDao.observeByCategory(VaultCategory.NSFW).collectAsState(emptyList())
+                val musicPlaylists by playlistDao.observeByCategory(VaultCategory.MUSIC).collectAsState(emptyList())
+                val sfwCrossRefs by playlistDao.observeCrossRefsByCategory(VaultCategory.SFW).collectAsState(emptyList())
+                val nsfwCrossRefs by playlistDao.observeCrossRefsByCategory(VaultCategory.NSFW).collectAsState(emptyList())
+                val musicCrossRefs by playlistDao.observeCrossRefsByCategory(VaultCategory.MUSIC).collectAsState(emptyList())
                 val downloadTasks by taskDao.observeActiveAndFailed().collectAsState(emptyList())
                 val settings by prefs.settingsFlow.collectAsState(VaultSettings())
+                var restoreSummaryResult by remember { mutableStateOf<BackupRestoreResult?>(null) }
 
                 val musicQueue by musicController.queue.collectAsState()
                 val currentMusicTrack by musicController.currentTrack.collectAsState()
@@ -429,6 +448,7 @@ class MainActivity : FragmentActivity() {
                     scope.launch {
                         val target = entity.category.opposite()
                         val (newPrimary, newThumb, newCarousel) = storage.moveClipFiles(entity, target)
+                        playlistDao.removeReelFromAllPlaylists(entity.id)
                         reelDao.moveCategory(entity.id, target, newPrimary, newThumb, newCarousel)
                         if (activeTab == VaultTab.SFW && sfwViewMode !is SectionViewMode.Grid) {
                             sfwViewMode = SectionViewMode.Grid
@@ -447,6 +467,7 @@ class MainActivity : FragmentActivity() {
                             val (newPrimary, newThumb, newCarousel) = storage.moveClipFiles(entity, target)
                             reelDao.moveCategory(entity.id, target, newPrimary, newThumb, newCarousel)
                         }
+                        playlistDao.removeReelsFromAllPlaylists(items.map { it.id })
                         showToast("Moved ${items.size} items")
                     }
                 }
@@ -457,6 +478,7 @@ class MainActivity : FragmentActivity() {
                             musicController.handleTrackDeleted(entity.id)
                         }
                         storage.deleteClipFiles(entity)
+                        playlistDao.removeReelFromAllPlaylists(entity.id)
                         reelDao.delete(entity)
                         if (entity.mediaType == MediaType.PHOTO) {
                             if (activeTab == VaultTab.SFW && sfwPhotos.size <= 1) {
@@ -472,8 +494,15 @@ class MainActivity : FragmentActivity() {
 
                 fun batchDelete(items: List<ReelEntity>) {
                     scope.launch {
-                        items.forEach { storage.deleteClipFiles(it) }
-                        reelDao.deleteByIds(items.map { it.id })
+                        items.forEach { item ->
+                            if (item.category == VaultCategory.MUSIC) {
+                                musicController.handleTrackDeleted(item.id)
+                            }
+                            storage.deleteClipFiles(item)
+                        }
+                        val ids = items.map { it.id }
+                        playlistDao.removeReelsFromAllPlaylists(ids)
+                        reelDao.deleteByIds(ids)
                         showToast("Deleted ${items.size} items")
                     }
                 }
@@ -487,6 +516,8 @@ class MainActivity : FragmentActivity() {
                         val items = reelDao.getByCategory(category)
                         items.forEach { storage.deleteClipFiles(it) }
                         storage.clearCategoryFiles(category)
+                        playlistDao.deleteCrossRefsByCategory(category)
+                        playlistDao.deletePlaylistsByCategory(category)
                         reelDao.deleteByCategory(category)
                         when (category) {
                             VaultCategory.SFW -> sfwViewMode = SectionViewMode.Grid
@@ -503,11 +534,138 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+                fun createPlaylist(category: VaultCategory, name: String) {
+                    val trimmed = name.trim()
+                    if (trimmed.isEmpty()) return
+                    scope.launch {
+                        playlistDao.insertPlaylist(
+                            PlaylistEntity(
+                                id = UUID.randomUUID().toString(),
+                                name = trimmed,
+                                category = category,
+                                createdAt = System.currentTimeMillis()
+                            )
+                        )
+                        showToast("Playlist \"$trimmed\" created")
+                    }
+                }
+
+                fun renamePlaylist(playlistId: String, newName: String) {
+                    val trimmed = newName.trim()
+                    if (trimmed.isEmpty()) return
+                    scope.launch {
+                        playlistDao.renamePlaylist(playlistId, trimmed)
+                        showToast("Playlist renamed")
+                    }
+                }
+
+                fun deletePlaylist(playlistId: String) {
+                    scope.launch {
+                        playlistDao.deleteCrossRefsForPlaylist(playlistId)
+                        playlistDao.deletePlaylistById(playlistId)
+                        showToast("Playlist deleted")
+                    }
+                }
+
+                fun addToPlaylist(playlistId: String, reelIds: List<String>) {
+                    if (reelIds.isEmpty()) return
+                    scope.launch {
+                        val startPos = (playlistDao.getMaxPosition(playlistId) ?: -1) + 1
+                        val refs = reelIds.distinct().mapIndexed { idx, rid ->
+                            PlaylistItemCrossRef(
+                                playlistId = playlistId,
+                                reelId = rid,
+                                position = startPos + idx
+                            )
+                        }
+                        playlistDao.insertCrossRefs(refs)
+                        showToast(if (refs.size == 1) "Added to playlist" else "Added ${refs.size} items to playlist")
+                    }
+                }
+
+                fun renameAndTags(id: String, title: String, tags: String) {
+                    scope.launch {
+                        reelDao.updateTitleAndTags(id, title, tags)
+                        showToast("Saved")
+                    }
+                }
+
+                fun cleanOrphanedFiles() {
+                    scope.launch {
+                        val res = storage.cleanOrphanedFiles(reelDao, playlistDao)
+                        storageUsage = storage.calculateStorageUsage()
+                        val freedStr = FormatUtils.formatBytes(res.freedBytes)
+                        showToast(
+                            "Cleaned ${res.deletedFiles} files, ${res.removedRows} rows ($freedStr freed)"
+                        )
+                    }
+                }
+
+                fun importPackItems(items: List<SharePackItem>, overrideCategory: VaultCategory?) {
+                    scope.launch {
+                        var queued = 0
+                        var skipped = 0
+                        items.forEach { item ->
+                            val existing = reelDao.findBySourceUrl(item.sourceUrl.trim())
+                            if (existing != null) {
+                                skipped++
+                            } else {
+                                val targetCat = overrideCategory ?: item.category
+                                scheduler.enqueue(
+                                    rawUrl = item.sourceUrl,
+                                    category = targetCat,
+                                    onMessage = {}
+                                )
+                                queued++
+                            }
+                        }
+                        showToast(
+                            if (skipped > 0) "Queued $queued items ($skipped duplicates skipped)"
+                            else "Queued $queued items"
+                        )
+                    }
+                }
+
+                val exportBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.CreateDocument("application/json")
+                ) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    scope.launch {
+                        VaultBackupManager.exportToUri(
+                            context = this@MainActivity,
+                            uri = uri,
+                            reelDao = reelDao,
+                            playlistDao = playlistDao
+                        ).fold(
+                            onSuccess = { count -> showToast("Exported backup ($count items)") },
+                            onFailure = { err -> showToast(err.message ?: "Backup export failed") }
+                        )
+                    }
+                }
+
+                val importBackupLauncher = rememberLauncherForActivityResult(
+                    contract = ActivityResultContracts.OpenDocument()
+                ) { uri ->
+                    if (uri == null) return@rememberLauncherForActivityResult
+                    scope.launch {
+                        VaultBackupManager.importFromUri(
+                            context = this@MainActivity,
+                            uri = uri,
+                            reelDao = reelDao,
+                            playlistDao = playlistDao
+                        ).fold(
+                            onSuccess = { res -> restoreSummaryResult = res },
+                            onFailure = { err -> showToast(err.message ?: "Backup import failed") }
+                        )
+                    }
+                }
+
                 fun exportAndRemove(entity: ReelEntity) {
                     scope.launch {
                         storage.exportMediaToGallery(entity).fold(
                             onSuccess = {
                                 storage.deleteClipFiles(entity)
+                                playlistDao.removeReelFromAllPlaylists(entity.id)
                                 reelDao.delete(entity)
                                 showToast("Exported original & removed from vault")
                             },
@@ -621,7 +779,8 @@ class MainActivity : FragmentActivity() {
                                     onOpenBrowser = { showInAppBrowser = true },
                                     onRetry = { scheduler.retry(it) },
                                     onDismiss = { scheduler.cancel(it) },
-                                    onShowMessage = ::showToast
+                                    onShowMessage = ::showToast,
+                                    onImportPack = ::importPackItems
                                 )
                             }
 
@@ -641,7 +800,15 @@ class MainActivity : FragmentActivity() {
                                     },
                                     onToggleFavorite = ::toggleFavorite,
                                     onDeleteTrack = ::deleteItem,
-                                    onCopyLink = ::showToast
+                                    onCopyLink = ::showToast,
+                                    playlists = musicPlaylists,
+                                    playlistCrossRefs = musicCrossRefs,
+                                    onCreatePlaylist = { name -> createPlaylist(VaultCategory.MUSIC, name) },
+                                    onRenamePlaylist = ::renamePlaylist,
+                                    onDeletePlaylist = ::deletePlaylist,
+                                    onAddToPlaylist = ::addToPlaylist,
+                                    onRenameAndTags = ::renameAndTags,
+                                    onBatchDelete = ::batchDelete
                                 )
                             }
 
@@ -682,6 +849,13 @@ class MainActivity : FragmentActivity() {
                                             onBatchSaveToGallery = ::batchSaveToGallery,
                                             onBatchMoveCategory = ::batchMoveCategory,
                                             onBatchDelete = ::batchDelete,
+                                            playlists = sfwPlaylists,
+                                            playlistCrossRefs = sfwCrossRefs,
+                                            onCreatePlaylist = { name -> createPlaylist(VaultCategory.SFW, name) },
+                                            onRenamePlaylist = ::renamePlaylist,
+                                            onDeletePlaylist = ::deletePlaylist,
+                                            onAddToPlaylist = ::addToPlaylist,
+                                            onRenameAndTags = ::renameAndTags,
                                             onNsfwExportConfirmChange = {}
                                         )
                                     }
@@ -766,6 +940,7 @@ class MainActivity : FragmentActivity() {
                                             onMoveCategory = ::moveItemCategory,
                                             onDelete = ::deleteItem,
                                             onCopyLink = ::showToast,
+                                            onRenameAndTags = ::renameAndTags,
                                             onMarkWatched = { reel ->
                                                 if (!reel.isWatched) {
                                                     scope.launch { reelDao.markWatched(reel.id) }
@@ -835,6 +1010,13 @@ class MainActivity : FragmentActivity() {
                                                 onBatchSaveToGallery = ::batchSaveToGallery,
                                                 onBatchMoveCategory = ::batchMoveCategory,
                                                 onBatchDelete = ::batchDelete,
+                                                playlists = nsfwPlaylists,
+                                                playlistCrossRefs = nsfwCrossRefs,
+                                                onCreatePlaylist = { name -> createPlaylist(VaultCategory.NSFW, name) },
+                                                onRenamePlaylist = ::renamePlaylist,
+                                                onDeletePlaylist = ::deletePlaylist,
+                                                onAddToPlaylist = ::addToPlaylist,
+                                                onRenameAndTags = ::renameAndTags,
                                                 onNsfwExportConfirmChange = { nsfwExportConfirmOpen = it }
                                             )
                                         }
@@ -919,6 +1101,7 @@ class MainActivity : FragmentActivity() {
                                                 onMoveCategory = ::moveItemCategory,
                                                 onDelete = ::deleteItem,
                                                 onCopyLink = ::showToast,
+                                                onRenameAndTags = ::renameAndTags,
                                                 onMarkWatched = { reel ->
                                                     if (!reel.isWatched) {
                                                         scope.launch { reelDao.markWatched(reel.id) }
@@ -1039,6 +1222,14 @@ class MainActivity : FragmentActivity() {
                                             showToast("Temp cache cleaned")
                                         }
                                     },
+                                    onCleanOrphans = ::cleanOrphanedFiles,
+                                    onExportBackup = {
+                                        val stamp = SimpleDateFormat("yyyyMMdd_HHmm", Locale.US).format(Date())
+                                        exportBackupLauncher.launch("reelvault_backup_$stamp.json")
+                                    },
+                                    onImportBackup = {
+                                        importBackupLauncher.launch(arrayOf("application/json", "text/*"))
+                                    },
                                     onVerifyNukePrivate = { onVerified ->
                                         authenticateFingerprintOrCredential(
                                             onSuccess = onVerified,
@@ -1048,6 +1239,40 @@ class MainActivity : FragmentActivity() {
                                     onNukeCategory = ::nukeCategory
                                 )
                             }
+                        }
+
+                        // Backup restore summary dialog (one-tap queue missing links)
+                        restoreSummaryResult?.let { res ->
+                            val missingCount = res.missingItems.size
+                            val summaryLines = buildString {
+                                append("Updated existing: ${res.updatedExisting}\n")
+                                append("Skipped unchanged: ${res.skippedDuplicates}\n")
+                                append("Playlists merged: ${res.playlistsMerged}\n")
+                                append("Playlist links restored: ${res.mappingsLinked}")
+                                if (missingCount > 0) {
+                                    append("\n\nMissing links not downloaded yet: $missingCount")
+                                }
+                            }
+                            GlassConfirmDialog(
+                                title = "Backup Restored",
+                                message = summaryLines,
+                                confirmLabel = if (missingCount > 0) "Queue $missingCount missing" else "Done",
+                                onCancel = { restoreSummaryResult = null },
+                                onConfirm = {
+                                    val toQueue = res.missingItems
+                                    restoreSummaryResult = null
+                                    if (toQueue.isNotEmpty()) {
+                                        toQueue.forEach { missing ->
+                                            scheduler.enqueue(
+                                                rawUrl = missing.sourceUrl,
+                                                category = missing.category,
+                                                onMessage = {}
+                                            )
+                                        }
+                                        showToast("Queued ${toQueue.size} missing items")
+                                    }
+                                }
+                            )
                         }
 
                         // Persistent Mini-Player Bar + Floating 5-icon Liquid Glass Dock

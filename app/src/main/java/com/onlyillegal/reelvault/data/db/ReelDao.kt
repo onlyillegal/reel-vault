@@ -32,6 +32,9 @@ interface ReelDao {
     @Query("SELECT * FROM reels WHERE category = :category")
     suspend fun getByCategory(category: VaultCategory): List<ReelEntity>
 
+    @Query("SELECT * FROM reels")
+    suspend fun getAll(): List<ReelEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(reel: ReelEntity)
 
@@ -40,6 +43,9 @@ interface ReelDao {
 
     @Update
     suspend fun update(reel: ReelEntity)
+
+    @Query("UPDATE reels SET title = :title, tags = :tags WHERE id = :id")
+    suspend fun updateTitleAndTags(id: String, title: String, tags: String)
 
     @Query("UPDATE reels SET isFavorite = :isFavorite WHERE id = :id")
     suspend fun setFavorite(id: String, isFavorite: Boolean)
