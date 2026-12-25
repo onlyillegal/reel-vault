@@ -134,8 +134,7 @@ private sealed interface HomeFeedEntry {
  * - Shorts & Photos tabs: clean bottom-anchored grids with multi-select support
  * - Videos tab: full-width 16:9 horizontal video cards opening VideoWatchScreen
  */
-@OptIn(ExperimentalFoundationApi::class)
-@kotlin.OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalFoundationApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun VaultGridScreen(
     category: VaultCategory,
