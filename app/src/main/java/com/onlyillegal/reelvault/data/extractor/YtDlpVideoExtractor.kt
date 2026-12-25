@@ -489,12 +489,25 @@ class YtDlpVideoExtractor(
             }
 
             // 7. Multi-photo Reddit gallery (is_gallery / gallery_data + media_metadata)
+            //    Single AnimatedImage media_metadata entries (s.mp4 / s.gif) are deferred to step 9b below.
             for (postObj in listOfNotNull(primaryPost, crosspost)) {
                 val mediaMetadata = postObj.optJSONObject("media_metadata") ?: continue
                 val galleryData = postObj.optJSONObject("gallery_data")
                 val galleryUrls = mutableListOf<String>()
 
                 val items = galleryData?.optJSONArray("items")
+                val totalEntries = items?.length() ?: mediaMetadata.length()
+                if (totalEntries == 1) {
+                    val onlyId = items?.optJSONObject(0)?.optString("media_id").orEmpty()
+                        .ifBlank { mediaMetadata.keys().takeIf { it.hasNext() }?.next().orEmpty() }
+                    val onlySource = mediaMetadata.optJSONObject(onlyId)?.optJSONObject("s")
+                    if (onlySource != null &&
+                        (onlySource.optString("mp4").isNotBlank() || onlySource.optString("gif").isNotBlank())
+                    ) {
+                        continue
+                    }
+                }
+
                 if (items != null && items.length() > 0) {
                     for (i in 0 until items.length()) {
                         val mediaId = items.optJSONObject(i)?.optString("media_id").orEmpty()
@@ -589,6 +602,131 @@ class YtDlpVideoExtractor(
                     log = ::log
                 )
                 if (media != null) return media
+            }
+
+            // 9b. Animated GIF / MP4 inside media_metadata (s.mp4 -> VIDEO, s.gif -> raw GIF bytes)
+            for (postObj in listOfNotNull(primaryPost, crosspost)) {
+                val mediaMetadata = postObj.optJSONObject("media_metadata") ?: continue
+                val keys = mediaMetadata.keys()
+                while (keys.hasNext()) {
+                    val mediaId = keys.next()
+                    val source = mediaMetadata.optJSONObject(mediaId)?.optJSONObject("s") ?: continue
+                    val mp4Url = source.optString("mp4")
+                        .let(RedditFallbackHelpers::unescapeHtmlAndJson)
+                        .trim()
+                    if (mp4Url.startsWith("http")) {
+                        log("Found animated media_metadata s.mp4: $mp4Url")
+                        val outFile = File(jobDir, "${taskId}_anim.mp4")
+                        val ok = okHttpDownloadToFile(
+                            urlStr = mp4Url,
+                            outFile = outFile,
+                            cookiesText = cookiesText,
+                            userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                            minBytes = 1024L,
+                            log = ::log
+                        ) { pct, eta, line -> onProgress(pct, eta, line) }
+                        if (ok && outFile.exists() && outFile.length() > 1024L) {
+                            onProgress(1f, 0L, "Done")
+                            return ExtractedMedia(
+                                mediaType = MediaType.VIDEO,
+                                mediaFiles = listOf(outFile),
+                                thumbFile = null,
+                                title = title,
+                                platform = "Reddit",
+                                durationMs = readDurationMs(outFile),
+                                fileSizeBytes = outFile.length()
+                            )
+                        }
+                    }
+
+                    val gifUrl = source.optString("gif")
+                        .let(RedditFallbackHelpers::unescapeHtmlAndJson)
+                        .trim()
+                    if (gifUrl.startsWith("http")) {
+                        log("Found animated media_metadata s.gif: $gifUrl")
+                        onProgress(0.3f, 0L, "Downloading GIF")
+                        val f = okHttpDownloadImage(
+                            urlStr = gifUrl,
+                            jobDir = jobDir,
+                            taskId = taskId,
+                            index = 0,
+                            cookiesText = cookiesText,
+                            userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                            log = ::log
+                        )
+                        if (f != null) {
+                            log("Animated GIF download succeeded: ${f.name} (${f.length()} B)")
+                            return ExtractedMedia(
+                                mediaType = MediaType.PHOTO,
+                                mediaFiles = listOf(f),
+                                thumbFile = f,
+                                title = title,
+                                platform = "Reddit",
+                                durationMs = 0L,
+                                fileSizeBytes = f.length()
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 9c. Direct .gifv (converted to .mp4 as VIDEO) or .gif (raw animated bytes) in url_overridden_by_dest
+            for (postObj in listOfNotNull(primaryPost, crosspost)) {
+                val dest = postObj.optString("url_overridden_by_dest")
+                    .ifBlank { postObj.optString("url") }
+                    .let(RedditFallbackHelpers::unescapeHtmlAndJson)
+                    .trim()
+                if (dest.isBlank()) continue
+                val cleanDest = dest.substringBefore('#').substringBefore('?')
+                if (cleanDest.endsWith(".gifv", ignoreCase = true)) {
+                    val mp4Url = cleanDest.dropLast(5) + ".mp4"
+                    log("Converted .gifv -> .mp4: $mp4Url")
+                    val outFile = File(jobDir, "${taskId}_gifv.mp4")
+                    val ok = okHttpDownloadToFile(
+                        urlStr = mp4Url,
+                        outFile = outFile,
+                        cookiesText = cookiesText,
+                        userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                        minBytes = 1024L,
+                        log = ::log
+                    ) { pct, eta, line -> onProgress(pct, eta, line) }
+                    if (ok && outFile.exists() && outFile.length() > 1024L) {
+                        onProgress(1f, 0L, "Done")
+                        return ExtractedMedia(
+                            mediaType = MediaType.VIDEO,
+                            mediaFiles = listOf(outFile),
+                            thumbFile = null,
+                            title = title,
+                            platform = "Reddit",
+                            durationMs = readDurationMs(outFile),
+                            fileSizeBytes = outFile.length()
+                        )
+                    }
+                } else if (cleanDest.endsWith(".gif", ignoreCase = true)) {
+                    log("Found direct .gif URL: $dest")
+                    onProgress(0.3f, 0L, "Downloading GIF")
+                    val f = okHttpDownloadImage(
+                        urlStr = dest,
+                        jobDir = jobDir,
+                        taskId = taskId,
+                        index = 0,
+                        cookiesText = cookiesText,
+                        userAgent = RedditFallbackHelpers.REDDIT_API_USER_AGENT,
+                        log = ::log
+                    )
+                    if (f != null) {
+                        log("Direct GIF download succeeded: ${f.name} (${f.length()} B)")
+                        return ExtractedMedia(
+                            mediaType = MediaType.PHOTO,
+                            mediaFiles = listOf(f),
+                            thumbFile = f,
+                            title = title,
+                            platform = "Reddit",
+                            durationMs = 0L,
+                            fileSizeBytes = f.length()
+                        )
+                    }
+                }
             }
 
             // 10. Direct single image post (url_overridden_by_dest or url)
@@ -964,9 +1102,16 @@ class YtDlpVideoExtractor(
     private fun extractFullResGalleryUrl(meta: JSONObject?): String? {
         if (meta == null) return null
         val source = meta.optJSONObject("s") ?: return null
-        val raw = source.optString("u")
-            .ifBlank { source.optString("gif") }
-            .ifBlank { source.optString("mp4") }
+        val isAnimated = meta.optString("e").equals("AnimatedImage", ignoreCase = true)
+        val raw = if (isAnimated) {
+            source.optString("mp4")
+                .ifBlank { source.optString("gif") }
+                .ifBlank { source.optString("u") }
+        } else {
+            source.optString("u")
+                .ifBlank { source.optString("mp4") }
+                .ifBlank { source.optString("gif") }
+        }
         return raw.takeIf { it.isNotBlank() }?.let(RedditFallbackHelpers::unescapeHtmlAndJson)
     }
 

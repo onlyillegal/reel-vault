@@ -26,6 +26,12 @@ interface ReelDao {
     @Query("SELECT * FROM reels WHERE id IN (:ids)")
     suspend fun getByIds(ids: List<String>): List<ReelEntity>
 
+    @Query("SELECT * FROM reels WHERE sourceUrl = :url LIMIT 1")
+    suspend fun findBySourceUrl(url: String): ReelEntity?
+
+    @Query("SELECT * FROM reels WHERE category = :category")
+    suspend fun getByCategory(category: VaultCategory): List<ReelEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun insert(reel: ReelEntity)
 
@@ -43,6 +49,12 @@ interface ReelDao {
 
     @Query("UPDATE reels SET savedToGallery = :saved WHERE id = :id")
     suspend fun setSavedToGallery(id: String, saved: Boolean)
+
+    @Query("UPDATE reels SET lastPositionMs = :positionMs WHERE id = :id")
+    suspend fun updateLastPosition(id: String, positionMs: Long)
+
+    @Query("UPDATE reels SET width = :width, height = :height WHERE id = :id")
+    suspend fun updateDimensions(id: String, width: Int, height: Int)
 
     @Query(
         """
@@ -65,4 +77,7 @@ interface ReelDao {
 
     @Query("DELETE FROM reels WHERE id IN (:ids)")
     suspend fun deleteByIds(ids: List<String>)
+
+    @Query("DELETE FROM reels WHERE category = :category")
+    suspend fun deleteByCategory(category: VaultCategory)
 }

@@ -155,6 +155,7 @@ class DownloadWorker(
                     } else {
                         storage.readDurationMs(targetVideo)
                     }
+                    val (videoWidth, videoHeight) = storage.readVideoDimensions(targetVideo)
 
                     reelDao.insert(
                         ReelEntity(
@@ -169,7 +170,9 @@ class DownloadWorker(
                             fileSizeBytes = totalBytes,
                             createdAt = System.currentTimeMillis(),
                             mediaType = MediaType.VIDEO,
-                            carouselPaths = ""
+                            carouselPaths = "",
+                            width = videoWidth,
+                            height = videoHeight
                         )
                     )
                 } else {

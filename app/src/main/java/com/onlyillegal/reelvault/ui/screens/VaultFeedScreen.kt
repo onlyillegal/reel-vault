@@ -195,15 +195,38 @@ fun VaultFeedScreen(
         }
     }
 
+    val currentItem = reels.getOrNull(currentRealIndex)
+    val isCurrentVideo = currentItem?.mediaType == MediaType.VIDEO
+    val currentSlideCount = remember(currentItem?.id, currentItem?.carouselPaths, currentItem?.localVideoPath) {
+        currentItem?.allMediaPaths()?.size ?: 0
+    }
+    val isCurrentSinglePhoto = currentItem?.mediaType == MediaType.PHOTO && currentSlideCount <= 1
+
     // Auto-scroll advances infinitely when toggled ON; otherwise videos loop by default
-    LaunchedEffect(endedSignal) {
-        if (endedSignal > 0L && autoNext && isActiveScreen && reels.size > 1) {
+    val videoEndedBaseline = remember(currentItem?.id, pagerState.currentPage, isActiveScreen, autoNext) {
+        endedSignal
+    }
+    LaunchedEffect(endedSignal, isCurrentVideo, autoNext, isActiveScreen, reels.size) {
+        if (isCurrentVideo && endedSignal > videoEndedBaseline && autoNext && isActiveScreen && reels.size > 1) {
             pagerState.animateScrollToPage(pagerState.currentPage + 1)
         }
     }
 
-    val currentItem = reels.getOrNull(currentRealIndex)
-    val isCurrentVideo = currentItem?.mediaType == MediaType.VIDEO
+    // Auto-scroll single photo items after 3000ms; cancel/restart on swipe or leaving screen
+    LaunchedEffect(
+        pagerState.currentPage,
+        pagerState.isScrollInProgress,
+        currentItem?.id,
+        isCurrentSinglePhoto,
+        autoNext,
+        isActiveScreen,
+        reels.size
+    ) {
+        if (isCurrentSinglePhoto && autoNext && isActiveScreen && reels.size > 1 && !pagerState.isScrollInProgress) {
+            delay(3000L)
+            pagerState.animateScrollToPage(pagerState.currentPage + 1)
+        }
+    }
 
     LaunchedEffect(currentItem?.id, currentItem?.localVideoPath, isActiveScreen, isMuted, autoNext) {
         if (isActiveScreen && currentItem != null && currentItem.mediaType == MediaType.VIDEO) {
@@ -286,11 +309,66 @@ fun VaultFeedScreen(
                     val activeSlidePath = slidePaths.getOrNull(carouselState.currentPage)
                     val activeSlideIsVideo = activeSlidePath != null &&
                         File(activeSlidePath).extension.lowercase() in videoSlideExts
-                    LaunchedEffect(isCurrent, activeSlidePath, activeSlideIsVideo, isMuted, autoNext) {
-                        if (isCurrent && activeSlideIsVideo && activeSlidePath != null) {
-                            player.playLocalFile(path = activeSlidePath, loop = true, muted = isMuted)
-                        } else if (isCurrent && !activeSlideIsVideo) {
+                    LaunchedEffect(isCurrent, isActiveScreen, activeSlidePath, activeSlideIsVideo, isMuted, autoNext) {
+                        if (isCurrent && isActiveScreen && activeSlideIsVideo && activeSlidePath != null) {
+                            player.playLocalFile(path = activeSlidePath, loop = !autoNext, muted = isMuted)
+                        } else if (isCurrent && (!activeSlideIsVideo || !isActiveScreen)) {
                             player.pause()
+                        }
+                    }
+
+                    // Carousel photo slide: wait 3000ms then advance to next slide (or next vertical item after last slide)
+                    LaunchedEffect(
+                        isCurrent,
+                        isActiveScreen,
+                        autoNext,
+                        carouselState.currentPage,
+                        carouselState.isScrollInProgress,
+                        pagerState.isScrollInProgress,
+                        activeSlideIsVideo,
+                        slidePaths.size,
+                        reels.size
+                    ) {
+                        if (isCurrent && isActiveScreen && autoNext && !activeSlideIsVideo &&
+                            !carouselState.isScrollInProgress && !pagerState.isScrollInProgress
+                        ) {
+                            delay(3000L)
+                            if (carouselState.currentPage < slidePaths.size - 1) {
+                                carouselState.animateScrollToPage(carouselState.currentPage + 1)
+                            } else if (reels.size > 1) {
+                                pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                            }
+                        }
+                    }
+
+                    // Carousel video slide: wait for playback completion (endedSignal) with loop = false
+                    val slideEndedBaseline = remember(
+                        isCurrent,
+                        isActiveScreen,
+                        autoNext,
+                        carouselState.currentPage,
+                        activeSlidePath
+                    ) {
+                        endedSignal
+                    }
+                    LaunchedEffect(
+                        endedSignal,
+                        isCurrent,
+                        isActiveScreen,
+                        autoNext,
+                        carouselState.currentPage,
+                        activeSlideIsVideo,
+                        slidePaths.size,
+                        reels.size
+                    ) {
+                        if (isCurrent && isActiveScreen && autoNext && activeSlideIsVideo &&
+                            endedSignal > slideEndedBaseline
+                        ) {
+                            if (carouselState.currentPage < slidePaths.size - 1) {
+                                carouselState.animateScrollToPage(carouselState.currentPage + 1)
+                            } else if (reels.size > 1) {
+                                pagerState.animateScrollToPage(pagerState.currentPage + 1)
+                            }
                         }
                     }
 
@@ -714,40 +792,39 @@ fun VaultFeedScreen(
                         onMoveCategory(reel)
                     }
                 )
-                if (isVideoMenu) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { onToggleAutoNext() }
-                            .padding(horizontal = 14.dp, vertical = 10.dp),
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = "Auto-Scroll",
-                                style = MaterialTheme.typography.bodyMedium,
-                                fontWeight = FontWeight.Medium,
-                                color = VaultColors.TextPrimary
-                            )
-                            Text(
-                                text = if (autoNext) "Advances to next video when finished" else "Looping current video",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = VaultColors.TextSecondary
-                            )
-                        }
-                        Switch(
-                            checked = autoNext,
-                            onCheckedChange = { onToggleAutoNext() },
-                            colors = SwitchDefaults.colors(
-                                checkedThumbColor = VaultColors.PitchBlack,
-                                checkedTrackColor = VaultColors.TextPrimary,
-                                uncheckedThumbColor = VaultColors.TextSecondary,
-                                uncheckedTrackColor = Color(0xFF2C2C2E),
-                                uncheckedBorderColor = Color.Transparent
-                            )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clickable { onToggleAutoNext() }
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Auto-Scroll",
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                            color = VaultColors.TextPrimary
+                        )
+                        Text(
+                            text = if (autoNext) "Advances automatically when finished"
+                            else "Looping / staying on current item",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = VaultColors.TextSecondary
                         )
                     }
+                    Switch(
+                        checked = autoNext,
+                        onCheckedChange = { onToggleAutoNext() },
+                        colors = SwitchDefaults.colors(
+                            checkedThumbColor = VaultColors.PitchBlack,
+                            checkedTrackColor = VaultColors.TextPrimary,
+                            uncheckedThumbColor = VaultColors.TextSecondary,
+                            uncheckedTrackColor = Color(0xFF2C2C2E),
+                            uncheckedBorderColor = Color.Transparent
+                        )
+                    )
                 }
                 HorizontalDivider(color = config.defaultBorderColor, modifier = Modifier.padding(vertical = 4.dp))
                 FeedSheetItem(

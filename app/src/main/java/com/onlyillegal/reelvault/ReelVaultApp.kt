@@ -48,6 +48,7 @@ class ReelVaultApp : Application() {
         downloadScheduler = DownloadScheduler(
             context = this,
             taskDao = database.downloadTaskDao(),
+            reelDao = database.reelDao(),
             extractor = extractor,
             appScope = appScope
         )

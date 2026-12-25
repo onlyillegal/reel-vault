@@ -2,14 +2,20 @@ package com.onlyillegal.reelvault.data.db
 
 enum class VaultCategory {
     SFW,
-    NSFW;
+    NSFW,
+    MUSIC;
 
-    fun opposite(): VaultCategory = if (this == SFW) NSFW else SFW
+    fun opposite(): VaultCategory = when (this) {
+        SFW -> NSFW
+        NSFW -> SFW
+        MUSIC -> MUSIC
+    }
 }
 
 enum class MediaType {
     VIDEO,
-    PHOTO
+    PHOTO,
+    AUDIO
 }
 
 enum class MediaFilter {

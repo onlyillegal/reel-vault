@@ -53,6 +53,9 @@ class VaultStorageManager(private val context: Context) {
     val nsfwDir: File
         get() = File(vaultRoot, "nsfw").also { ensureDir(it) }
 
+    val musicDir: File
+        get() = File(vaultRoot, "music").also { ensureDir(it) }
+
     val tempDir: File
         get() = File(vaultRoot, "tmp").also { ensureDir(it) }
 
@@ -67,8 +70,10 @@ class VaultStorageManager(private val context: Context) {
         ensureDir(vaultRoot)
         ensureDir(sfwDir)
         ensureDir(nsfwDir)
+        ensureDir(musicDir)
         ensureDir(File(sfwDir, ".thumbs"))
         ensureDir(File(nsfwDir, ".thumbs"))
+        ensureDir(File(musicDir, ".thumbs"))
         ensureDir(tempDir)
         val noMedia = File(vaultRoot, ".nomedia")
         if (!noMedia.exists()) {
@@ -81,8 +86,11 @@ class VaultStorageManager(private val context: Context) {
         return dir
     }
 
-    fun categoryDir(category: VaultCategory): File =
-        if (category == VaultCategory.SFW) sfwDir else nsfwDir
+    fun categoryDir(category: VaultCategory): File = when (category) {
+        VaultCategory.SFW -> sfwDir
+        VaultCategory.NSFW -> nsfwDir
+        VaultCategory.MUSIC -> musicDir
+    }
 
     fun thumbsDir(category: VaultCategory): File =
         File(categoryDir(category), ".thumbs").also { ensureDir(it) }
@@ -160,6 +168,18 @@ class VaultStorageManager(private val context: Context) {
         runCatching { File(entity.thumbPath).takeIf { it.exists() }?.delete() }
     }
 
+    suspend fun clearCategoryFiles(category: VaultCategory) = withContext(Dispatchers.IO) {
+        val dir = categoryDir(category)
+        dir.listFiles()?.forEach { child ->
+            if (child.isDirectory && child.name == ".thumbs") {
+                child.listFiles()?.forEach { runCatching { it.deleteRecursively() } }
+            } else {
+                runCatching { child.deleteRecursively() }
+            }
+        }
+        ensureDir(File(dir, ".thumbs"))
+    }
+
     suspend fun clearTempFiles(): Long = withContext(Dispatchers.IO) {
         val freed = directorySize(tempDir)
         tempDir.listFiles()?.forEach { it.deleteRecursively() }
@@ -224,6 +244,21 @@ class VaultStorageManager(private val context: Context) {
             retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
         } catch (_: Throwable) {
             0L
+        } finally {
+            runCatching { retriever.release() }
+        }
+    }
+
+    fun readVideoDimensions(videoFile: File): Pair<Int, Int> {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(videoFile.absolutePath)
+            val w = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 0
+            val h = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 0
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            if (rot == 90 || rot == 270) h to w else w to h
+        } catch (_: Throwable) {
+            0 to 0
         } finally {
             runCatching { retriever.release() }
         }

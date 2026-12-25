@@ -140,7 +140,6 @@ fun AddScreen(
         urlText = ""
         inputVisible = false
         keyboard?.hide()
-        onShowMessage(if (category == VaultCategory.NSFW) "Queued privately" else "Queued to vault")
     }
 
     Box(

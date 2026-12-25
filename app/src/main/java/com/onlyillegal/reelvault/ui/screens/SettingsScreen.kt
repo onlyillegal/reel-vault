@@ -23,6 +23,7 @@ import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.CleaningServices
 import androidx.compose.material.icons.rounded.Cookie
+import androidx.compose.material.icons.rounded.DeleteForever
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.Fingerprint
 import androidx.compose.material.icons.rounded.RestartAlt
@@ -56,9 +57,11 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
+import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.data.prefs.VaultSettings
 import com.onlyillegal.reelvault.data.storage.StorageUsage
 import com.onlyillegal.reelvault.ui.components.FormatUtils
+import com.onlyillegal.reelvault.ui.components.GlassConfirmDialog
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
@@ -69,6 +72,7 @@ fun SettingsScreen(
     settings: VaultSettings,
     storageUsage: StorageUsage?,
     hasCookies: Boolean,
+    savedCookieDomains: List<String>,
     isUpdatingExtractor: Boolean,
     extractorStatus: String?,
     onUpdateExtractor: () -> Unit,
@@ -93,10 +97,13 @@ fun SettingsScreen(
     onSetBiometricEnabled: (Boolean) -> Unit,
     onSetAutoLockOnStop: (Boolean) -> Unit,
     onSetAlwaysSecureWindow: (Boolean) -> Unit,
-    onClearTemp: () -> Unit
+    onClearTemp: () -> Unit,
+    onVerifyNukePrivate: (onVerified: () -> Unit) -> Unit,
+    onNukeCategory: (VaultCategory) -> Unit
 ) {
     val config = LocalGlassConfig.current
     var showPasteCookiesDialog by remember { mutableStateOf(false) }
+    var confirmNukeCategory by remember { mutableStateOf<VaultCategory?>(null) }
 
     Box(
         modifier = Modifier
@@ -167,6 +174,28 @@ fun SettingsScreen(
                             subtitle = "Import cookies exported from desktop browser",
                             onClick = { showPasteCookiesDialog = true }
                         )
+                        HorizontalDivider(color = config.defaultBorderColor)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 16.dp, vertical = 12.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "Saved Cookies",
+                                style = MaterialTheme.typography.bodySmall,
+                                fontWeight = FontWeight.Medium,
+                                color = VaultColors.TextSecondary
+                            )
+                            Spacer(modifier = Modifier.width(12.dp))
+                            Text(
+                                text = if (savedCookieDomains.isEmpty()) "None"
+                                else savedCookieDomains.joinToString(" · ") { "$it ✓" },
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (savedCookieDomains.isEmpty()) VaultColors.TextTertiary else VaultColors.TextPrimary
+                            )
+                        }
                     }
                 }
             }
@@ -420,6 +449,46 @@ fun SettingsScreen(
                     }
                 }
             }
+            // 7. CATEGORY WIPE CONTROLS (NO "Nuke All" button)
+            item { SectionLabel("DATA MANAGEMENT") }
+            item {
+                LiquidGlassSurface(
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(20.dp),
+                    fillColor = VaultColors.GlassFillSubtle,
+                    blurRadiusPx = 0f
+                ) {
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        ActionRow(
+                            icon = Icons.Rounded.DeleteForever,
+                            title = "Nuke Public",
+                            subtitle = "Delete all public videos, photos & carousels",
+                            tint = VaultColors.SubtleDanger,
+                            onClick = { confirmNukeCategory = VaultCategory.SFW }
+                        )
+                        HorizontalDivider(color = config.defaultBorderColor)
+                        ActionRow(
+                            icon = Icons.Rounded.Fingerprint,
+                            title = "Nuke Private",
+                            subtitle = "Requires unlock • Delete all private items",
+                            tint = VaultColors.SubtleDanger,
+                            onClick = {
+                                onVerifyNukePrivate {
+                                    confirmNukeCategory = VaultCategory.NSFW
+                                }
+                            }
+                        )
+                        HorizontalDivider(color = config.defaultBorderColor)
+                        ActionRow(
+                            icon = Icons.Rounded.DeleteForever,
+                            title = "Nuke Music",
+                            subtitle = "Delete all saved music tracks",
+                            tint = VaultColors.SubtleDanger,
+                            onClick = { confirmNukeCategory = VaultCategory.MUSIC }
+                        )
+                    }
+                }
+            }
         }
     }
 
@@ -429,6 +498,28 @@ fun SettingsScreen(
             onSave = { content ->
                 onImportRawCookies(content)
                 showPasteCookiesDialog = false
+            }
+        )
+    }
+
+    confirmNukeCategory?.let { target ->
+        val (title, message) = when (target) {
+            VaultCategory.SFW -> "Nuke Public vault?" to
+                "Permanently deletes all public items and files. Private, Music, and saved cookies stay intact."
+            VaultCategory.NSFW -> "Nuke Private vault?" to
+                "Permanently deletes all private items and files. Public, Music, and saved cookies stay intact."
+            VaultCategory.MUSIC -> "Nuke Music vault?" to
+                "Permanently deletes all music items and files. Public, Private, and saved cookies stay intact."
+        }
+        GlassConfirmDialog(
+            title = title,
+            message = message,
+            confirmLabel = "Delete All",
+            isDestructive = true,
+            onCancel = { confirmNukeCategory = null },
+            onConfirm = {
+                confirmNukeCategory = null
+                onNukeCategory(target)
             }
         )
     }
@@ -455,6 +546,7 @@ private fun ActionRow(
     subtitle: String,
     loading: Boolean = false,
     enabled: Boolean = true,
+    tint: Color = VaultColors.TextPrimary,
     trailingLabel: String? = null,
     trailingColor: Color = VaultColors.TextPrimary,
     onTrailingClick: (() -> Unit)? = null,
@@ -477,7 +569,7 @@ private fun ActionRow(
             Icon(
                 imageVector = icon,
                 contentDescription = null,
-                tint = VaultColors.TextPrimary,
+                tint = tint,
                 modifier = Modifier.size(22.dp)
             )
         }
@@ -487,7 +579,7 @@ private fun ActionRow(
                 text = title,
                 style = MaterialTheme.typography.bodyMedium,
                 fontWeight = FontWeight.Medium,
-                color = VaultColors.TextPrimary
+                color = tint
             )
             Text(
                 text = subtitle,

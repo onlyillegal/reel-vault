@@ -153,6 +153,9 @@ class MainActivity : FragmentActivity() {
                 // Settings & extractor status
                 var storageUsage by remember { mutableStateOf<StorageUsage?>(null) }
                 var hasCookies by remember { mutableStateOf(app.secureCookieStore.hasCookies()) }
+                var savedCookieDomains by remember {
+                    mutableStateOf(parseSavedCookieDomains(app.secureCookieStore.getCookies()))
+                }
                 var isUpdatingExtractor by remember { mutableStateOf(false) }
                 var extractorStatus by remember { mutableStateOf<String?>(null) }
 
@@ -258,6 +261,7 @@ class MainActivity : FragmentActivity() {
                             }
                             Lifecycle.Event.ON_RESUME -> {
                                 hasCookies = app.secureCookieStore.hasCookies()
+                                savedCookieDomains = parseSavedCookieDomains(app.secureCookieStore.getCookies())
                             }
                             else -> Unit
                         }
@@ -277,6 +281,7 @@ class MainActivity : FragmentActivity() {
                     if (activeTab == VaultTab.SETTINGS) {
                         storageUsage = storage.calculateStorageUsage()
                         hasCookies = app.secureCookieStore.hasCookies()
+                        savedCookieDomains = parseSavedCookieDomains(app.secureCookieStore.getCookies())
                     }
                 }
 
@@ -373,6 +378,27 @@ class MainActivity : FragmentActivity() {
                     }
                 }
 
+                fun nukeCategory(category: VaultCategory) {
+                    scope.launch {
+                        val items = reelDao.getByCategory(category)
+                        items.forEach { storage.deleteClipFiles(it) }
+                        storage.clearCategoryFiles(category)
+                        reelDao.deleteByCategory(category)
+                        when (category) {
+                            VaultCategory.SFW -> sfwViewMode = SectionViewMode.Grid
+                            VaultCategory.NSFW -> nsfwViewMode = SectionViewMode.Grid
+                            VaultCategory.MUSIC -> Unit
+                        }
+                        storageUsage = storage.calculateStorageUsage()
+                        val msg = when (category) {
+                            VaultCategory.SFW -> "Public vault cleared"
+                            VaultCategory.NSFW -> "Private vault cleared"
+                            VaultCategory.MUSIC -> "Music vault cleared"
+                        }
+                        showToast(msg)
+                    }
+                }
+
                 fun exportAndRemove(entity: ReelEntity) {
                     scope.launch {
                         storage.exportMediaToGallery(entity).fold(
@@ -443,7 +469,18 @@ class MainActivity : FragmentActivity() {
                             VaultTab.ADD -> {
                                 AddScreen(
                                     tasks = downloadTasks,
-                                    onEnqueue = { url, category -> scheduler.enqueue(url, category) },
+                                    onEnqueue = { url, category ->
+                                        scheduler.enqueue(url, category) { queued ->
+                                            val msg = if (!queued) {
+                                                "Already saved in vault"
+                                            } else if (category == VaultCategory.NSFW) {
+                                                "Queued privately"
+                                            } else {
+                                                "Queued to vault"
+                                            }
+                                            showToast(msg)
+                                        }
+                                    },
                                     onRetry = { scheduler.retry(it) },
                                     onDismiss = { scheduler.cancel(it) },
                                     onShowMessage = ::showToast
@@ -691,6 +728,7 @@ class MainActivity : FragmentActivity() {
                                     settings = settings,
                                     storageUsage = storageUsage,
                                     hasCookies = hasCookies,
+                                    savedCookieDomains = savedCookieDomains,
                                     isUpdatingExtractor = isUpdatingExtractor,
                                     extractorStatus = extractorStatus,
                                     onUpdateExtractor = {
@@ -739,12 +777,14 @@ class MainActivity : FragmentActivity() {
                                         app.secureCookieStore.saveCookies(content)
                                         storage.saveCookies(content)
                                         hasCookies = app.secureCookieStore.hasCookies()
+                                        savedCookieDomains = parseSavedCookieDomains(app.secureCookieStore.getCookies())
                                         showToast("Cookies saved securely")
                                     },
                                     onClearCookies = {
                                         app.secureCookieStore.clearCookies()
                                         storage.clearCookies()
                                         hasCookies = false
+                                        savedCookieDomains = emptyList()
                                         showToast("Cookies cleared")
                                     },
                                     onSetPureBlackAmoled = { scope.launch { prefs.setPureBlackAmoled(it) } },
@@ -770,7 +810,14 @@ class MainActivity : FragmentActivity() {
                                             storageUsage = storage.calculateStorageUsage()
                                             showToast("Temp cache cleaned")
                                         }
-                                    }
+                                    },
+                                    onVerifyNukePrivate = { onVerified ->
+                                        authenticateFingerprintOrCredential(
+                                            onSuccess = onVerified,
+                                            onError = { msg -> showToast(msg) }
+                                        )
+                                    },
+                                    onNukeCategory = ::nukeCategory
                                 )
                             }
                         }
@@ -881,6 +928,31 @@ class MainActivity : FragmentActivity() {
                 .build()
             prompt.authenticate(promptInfo)
         }
+    }
+
+    private fun parseSavedCookieDomains(rawNetscapeCookies: String?): List<String> {
+        if (rawNetscapeCookies.isNullOrBlank()) return emptyList()
+        val matched = linkedSetOf<String>()
+        rawNetscapeCookies.lineSequence().forEach { line ->
+            val trimmed = line.trim()
+            if (trimmed.isEmpty() || trimmed.startsWith("#")) return@forEach
+            val parts = trimmed.split('\t')
+            if (parts.size < 7) return@forEach
+            val domain = parts[0].trim().lowercase().trimStart('.')
+            when {
+                domain.contains("instagram.com") || domain.contains("instagr.am") -> matched.add("Instagram")
+                domain.contains("reddit.com") || domain.contains("redd.it") -> matched.add("Reddit")
+                domain.contains("youtube.com") || domain.contains("youtu.be") || domain == "google.com" -> matched.add("YouTube")
+                domain.contains("twitter.com") || domain.contains("x.com") -> matched.add("X")
+                domain.contains("tiktok.com") -> matched.add("TikTok")
+                domain.contains("redgifs.com") -> matched.add("Redgifs")
+                domain.isNotBlank() -> {
+                    val label = domain.substringBefore('.').replaceFirstChar { it.uppercase() }
+                    if (label.isNotBlank()) matched.add(label)
+                }
+            }
+        }
+        return matched.toList()
     }
 
     override fun onDestroy() {

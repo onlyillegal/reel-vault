@@ -30,7 +30,10 @@ data class ReelEntity(
     /**
      * Pipe-delimited absolute file paths for multi-photo carousels (empty for single videos/photos).
      */
-    val carouselPaths: String = ""
+    val carouselPaths: String = "",
+    val width: Int = 0,
+    val height: Int = 0,
+    val lastPositionMs: Long = 0L
 ) {
     fun allMediaPaths(): List<String> {
         return if (carouselPaths.isNotBlank()) {

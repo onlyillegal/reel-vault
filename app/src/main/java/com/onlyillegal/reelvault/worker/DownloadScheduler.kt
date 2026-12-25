@@ -9,25 +9,32 @@ import androidx.work.workDataOf
 import com.onlyillegal.reelvault.data.db.DownloadStatus
 import com.onlyillegal.reelvault.data.db.DownloadTaskDao
 import com.onlyillegal.reelvault.data.db.DownloadTaskEntity
+import com.onlyillegal.reelvault.data.db.ReelDao
 import com.onlyillegal.reelvault.data.db.VaultCategory
 import com.onlyillegal.reelvault.data.extractor.UrlUtils
 import com.onlyillegal.reelvault.data.extractor.VideoExtractor
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.util.UUID
 
 class DownloadScheduler(
     private val context: Context,
     private val taskDao: DownloadTaskDao,
+    private val reelDao: ReelDao,
     private val extractor: VideoExtractor,
     private val appScope: CoroutineScope
 ) {
     private val workManager: WorkManager
         get() = WorkManager.getInstance(context)
 
-    fun enqueue(rawUrl: String, category: VaultCategory) {
-        val url = UrlUtils.extractFirstUrl(rawUrl) ?: rawUrl.trim()
+    fun enqueue(
+        rawUrl: String,
+        category: VaultCategory,
+        onResult: ((queued: Boolean) -> Unit)? = null
+    ) {
+        val url = (UrlUtils.extractFirstUrl(rawUrl) ?: rawUrl).trim()
         if (!UrlUtils.isValidHttpUrl(url)) return
 
         val taskId = UUID.randomUUID().toString()
@@ -35,6 +42,13 @@ class DownloadScheduler(
         val displayTitle = if (category == VaultCategory.NSFW) "Private clip" else "$platform clip"
 
         appScope.launch(Dispatchers.IO) {
+            val duplicate = reelDao.findBySourceUrl(url.trim())
+            if (duplicate != null) {
+                withContext(Dispatchers.Main) {
+                    onResult?.invoke(false)
+                }
+                return@launch
+            }
             val entity = DownloadTaskEntity(
                 id = taskId,
                 url = url,
@@ -46,6 +60,9 @@ class DownloadScheduler(
             )
             taskDao.upsert(entity)
             dispatchWork(taskId, url, category)
+            withContext(Dispatchers.Main) {
+                onResult?.invoke(true)
+            }
         }
     }
 
