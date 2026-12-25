@@ -43,6 +43,7 @@ import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
 import androidx.compose.material.icons.rounded.Lock
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.CircularProgressIndicator
@@ -89,6 +90,7 @@ import com.onlyillegal.reelvault.ui.theme.VaultColors
 fun AddScreen(
     tasks: List<DownloadTaskEntity>,
     onEnqueue: (url: String, category: VaultCategory) -> Unit,
+    onOpenBrowser: () -> Unit,
     onRetry: (DownloadTaskEntity) -> Unit,
     onDismiss: (DownloadTaskEntity) -> Unit,
     onShowMessage: (String) -> Unit
@@ -202,6 +204,43 @@ fun AddScreen(
                             fontSize = 18.sp,
                             fontWeight = FontWeight.SemiBold,
                             letterSpacing = (-0.3).sp
+                        ),
+                        color = VaultColors.TextPrimary
+                    )
+                }
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+
+            LiquidGlassSurface(
+                modifier = Modifier
+                    .height(44.dp)
+                    .clickable {
+                        haptics.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+                        onOpenBrowser()
+                    },
+                shape = RoundedCornerShape(22.dp),
+                fillColor = VaultColors.GlassFillSubtle,
+                borderColor = config.defaultBorderColor,
+                borderWidth = 1.dp,
+                specularAlpha = 0.08f
+            ) {
+                Row(
+                    modifier = Modifier.padding(horizontal = 20.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.Center
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Public,
+                        contentDescription = null,
+                        tint = VaultColors.TextSecondary,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "Browse & Grab",
+                        style = MaterialTheme.typography.bodyMedium.copy(
+                            fontWeight = FontWeight.Medium
                         ),
                         color = VaultColors.TextPrimary
                     )

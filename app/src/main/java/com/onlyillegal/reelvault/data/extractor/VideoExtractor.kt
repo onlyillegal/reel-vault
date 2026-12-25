@@ -26,6 +26,9 @@ interface VideoExtractor {
         taskId: String,
         tempDir: File,
         cookiesFile: File?,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookieHeaderOverride: String? = null,
         onProgress: (progress: Float, etaSeconds: Long, statusLine: String) -> Unit
     ): Result<ExtractedMedia>
 

@@ -69,6 +69,7 @@ import com.onlyillegal.reelvault.ui.components.NsfwConfirmDialog
 import com.onlyillegal.reelvault.ui.components.VaultTab
 import com.onlyillegal.reelvault.ui.player.PooledReelPlayer
 import com.onlyillegal.reelvault.ui.screens.AddScreen
+import com.onlyillegal.reelvault.ui.screens.InAppBrowserScreen
 import com.onlyillegal.reelvault.ui.screens.PhotoViewerScreen
 import com.onlyillegal.reelvault.ui.screens.SettingsScreen
 import com.onlyillegal.reelvault.ui.screens.VaultFeedScreen
@@ -185,6 +186,7 @@ class MainActivity : FragmentActivity() {
                 var nsfwFilter by remember { mutableStateOf(MediaFilter.ALL) }
                 var isFullscreen by remember { mutableStateOf(false) }
                 var isLandscapeFullscreen by remember { mutableStateOf(false) }
+                var showInAppBrowser by remember { mutableStateOf(false) }
 
                 // Locked section gate state
                 var isNsfwUnlocked by remember { mutableStateOf(false) }
@@ -545,6 +547,7 @@ class MainActivity : FragmentActivity() {
                                             showToast(msg)
                                         }
                                     },
+                                    onOpenBrowser = { showInAppBrowser = true },
                                     onRetry = { scheduler.retry(it) },
                                     onDismiss = { scheduler.cancel(it) },
                                     onShowMessage = ::showToast
@@ -983,9 +986,9 @@ class MainActivity : FragmentActivity() {
                             }
                         }
 
-                        // Floating 5-icon Liquid Glass Dock (hidden in Full-Screen viewer / WatchVideo modes)
+                        // Floating 5-icon Liquid Glass Dock (hidden in Full-Screen viewer / WatchVideo / Browser modes)
                         AnimatedVisibility(
-                            visible = !isFullscreen && !isLandscapeFullscreen && !inWatchVideo,
+                            visible = !isFullscreen && !isLandscapeFullscreen && !inWatchVideo && !showInAppBrowser,
                             enter = fadeIn(),
                             exit = fadeOut(),
                             modifier = Modifier.align(Alignment.BottomCenter)
@@ -1011,6 +1014,29 @@ class MainActivity : FragmentActivity() {
                                             }
                                         }
                                         VaultTab.SETTINGS -> activeTab = VaultTab.SETTINGS
+                                    }
+                                }
+                            )
+                        }
+
+                        if (showInAppBrowser) {
+                            InAppBrowserScreen(
+                                onClose = { showInAppBrowser = false },
+                                onDownloadStream = { streamUrl, category, referer, userAgent, cookieHeader ->
+                                    scheduler.enqueue(
+                                        rawUrl = streamUrl,
+                                        category = category,
+                                        referer = referer,
+                                        userAgent = userAgent,
+                                        cookieHeader = cookieHeader
+                                    ) { queued ->
+                                        val msg = when {
+                                            !queued -> "Already saved in vault"
+                                            category == VaultCategory.NSFW -> "Queued privately"
+                                            category == VaultCategory.MUSIC -> "Queued to Music"
+                                            else -> "Queued to Main Vault"
+                                        }
+                                        showToast(msg)
                                     }
                                 }
                             )

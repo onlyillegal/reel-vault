@@ -32,6 +32,9 @@ class DownloadWorker(
         val categoryName = inputData.getString(KEY_CATEGORY) ?: VaultCategory.SFW.name
         val category = runCatching { VaultCategory.valueOf(categoryName) }.getOrDefault(VaultCategory.SFW)
         val isPrivate = category == VaultCategory.NSFW
+        val referer = inputData.getString(KEY_REFERER)?.takeIf { it.isNotBlank() }
+        val userAgent = inputData.getString(KEY_USER_AGENT)?.takeIf { it.isNotBlank() }
+        val cookieHeaderOverride = inputData.getString(KEY_COOKIE_HEADER)?.takeIf { it.isNotBlank() }
 
         val app = applicationContext as ReelVaultApp
         val taskDao = app.database.downloadTaskDao()
@@ -82,6 +85,9 @@ class DownloadWorker(
                 taskId = taskId,
                 tempDir = storage.tempDir,
                 cookiesFile = tempCookieFile,
+                referer = referer,
+                userAgent = userAgent,
+                cookieHeaderOverride = cookieHeaderOverride,
                 onProgress = { progress, eta, statusLine ->
                     val now = System.currentTimeMillis()
                     val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
@@ -366,6 +372,9 @@ class DownloadWorker(
         const val KEY_TASK_ID = "task_id"
         const val KEY_URL = "url"
         const val KEY_CATEGORY = "category"
+        const val KEY_REFERER = "referer"
+        const val KEY_USER_AGENT = "user_agent"
+        const val KEY_COOKIE_HEADER = "cookie_header"
         const val CHANNEL_ID = "reel_vault_downloads"
     }
 }

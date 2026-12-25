@@ -70,6 +70,9 @@ class YtDlpVideoExtractor(
         taskId: String,
         tempDir: File,
         cookiesFile: File?,
+        referer: String?,
+        userAgent: String?,
+        cookieHeaderOverride: String?,
         onProgress: (progress: Float, etaSeconds: Long, statusLine: String) -> Unit
     ): Result<ExtractedMedia> = withContext(Dispatchers.IO) {
         val logBuilder = StringBuilder()
@@ -80,18 +83,29 @@ class YtDlpVideoExtractor(
         }
 
         val validCookies = cookiesFile?.takeIf { it.exists() && it.length() > 10L }
-        val cookieHeader = validCookies?.let { buildCookieHeaderForUrl(it, url) }
+        val cleanCookieOverride = cookieHeaderOverride?.takeIf { it.isNotBlank() }
+        val cookieHeader = cleanCookieOverride ?: validCookies?.let { buildCookieHeaderForUrl(it, url) }
 
         logBuilder.appendLine("=== ReelVault Download Log ===")
         logBuilder.appendLine("Platform: $platform")
         logBuilder.appendLine("URL: $url")
-        logBuilder.appendLine("Cookies: ${if (validCookies != null) "present (${validCookies.length()} B)" else "none"}")
+        logBuilder.appendLine(
+            "Cookies: ${
+                when {
+                    cleanCookieOverride != null -> "browser-header override"
+                    validCookies != null -> "present (${validCookies.length()} B)"
+                    else -> "none"
+                }
+            }"
+        )
+        if (!referer.isNullOrBlank()) logBuilder.appendLine("Referer: $referer")
+        if (!userAgent.isNullOrBlank()) logBuilder.appendLine("User-Agent override: present")
 
         runCatching {
             // 1. Direct Image fast path (zero compression, untouched original bytes)
             if (UrlUtils.isDirectImageUrl(url)) {
                 logBuilder.appendLine("[Strategy] Direct image download")
-                val out = downloadDirectImage(url, jobDir, taskId, 0, cookieHeader)
+                val out = downloadDirectImage(url, jobDir, taskId, 0, cookieHeader, referer, userAgent)
                 if (out != null) {
                     return@runCatching ExtractedMedia(
                         mediaType = MediaType.PHOTO,
@@ -108,7 +122,7 @@ class YtDlpVideoExtractor(
             // 2. Direct Video fast path (zero compression, untouched original bytes)
             if (UrlUtils.isDirectMediaUrl(url)) {
                 logBuilder.appendLine("[Strategy] Direct video download")
-                val out = downloadDirectVideo(url, jobDir, taskId, platform, cookieHeader, onProgress)
+                val out = downloadDirectVideo(url, jobDir, taskId, platform, cookieHeader, referer, userAgent, onProgress)
                 if (out != null) return@runCatching out
             }
 
@@ -147,6 +161,9 @@ class YtDlpVideoExtractor(
                         platform = platform,
                         cookiesFile = tempCookieCopy,
                         extraArgs = extraArgs,
+                        referer = referer,
+                        userAgent = userAgent,
+                        cookieHeader = cleanCookieOverride,
                         onProgress = onProgress,
                         logBuilder = logBuilder
                     )
@@ -265,6 +282,9 @@ class YtDlpVideoExtractor(
         platform: String,
         cookiesFile: File?,
         extraArgs: List<Pair<String, String?>>,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookieHeader: String? = null,
         onProgress: (Float, Long, String) -> Unit,
         logBuilder: StringBuilder
     ): ExtractedMedia? {
@@ -291,6 +311,15 @@ class YtDlpVideoExtractor(
 
             if (cookiesFile != null) {
                 addOption("--cookies", cookiesFile.absolutePath)
+            }
+            if (!referer.isNullOrBlank()) {
+                addOption("--referer", referer)
+            }
+            if (!userAgent.isNullOrBlank() && extraArgs.none { it.first == "--user-agent" }) {
+                addOption("--user-agent", userAgent)
+            }
+            if (!cookieHeader.isNullOrBlank()) {
+                addOption("--add-header", "Cookie: $cookieHeader")
             }
 
             extraArgs.forEach { (k, v) ->
@@ -2297,6 +2326,8 @@ class YtDlpVideoExtractor(
         taskId: String,
         platform: String,
         cookieHeader: String?,
+        referer: String? = null,
+        userAgent: String? = null,
         onProgress: (Float, Long, String) -> Unit
     ): ExtractedMedia? {
         return runCatching {
@@ -2304,7 +2335,8 @@ class YtDlpVideoExtractor(
                 connectTimeout = 15_000
                 readTimeout = 45_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", browserUserAgent)
+                setRequestProperty("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: browserUserAgent)
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
                 if (!cookieHeader.isNullOrBlank()) setRequestProperty("Cookie", cookieHeader)
             }
             if (conn.responseCode !in 200..299) {
@@ -2355,14 +2387,17 @@ class YtDlpVideoExtractor(
         jobDir: File,
         taskId: String,
         index: Int,
-        cookieHeader: String?
+        cookieHeader: String?,
+        referer: String? = null,
+        userAgent: String? = null
     ): File? {
         return runCatching {
             val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                 connectTimeout = 15_000
                 readTimeout = 30_000
                 instanceFollowRedirects = true
-                setRequestProperty("User-Agent", browserUserAgent)
+                setRequestProperty("User-Agent", userAgent?.takeIf { it.isNotBlank() } ?: browserUserAgent)
+                if (!referer.isNullOrBlank()) setRequestProperty("Referer", referer)
                 if (!cookieHeader.isNullOrBlank()) setRequestProperty("Cookie", cookieHeader)
             }
             if (conn.responseCode !in 200..299) {

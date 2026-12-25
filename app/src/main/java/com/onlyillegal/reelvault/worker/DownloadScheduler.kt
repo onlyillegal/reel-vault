@@ -32,6 +32,9 @@ class DownloadScheduler(
     fun enqueue(
         rawUrl: String,
         category: VaultCategory,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookieHeader: String? = null,
         onResult: ((queued: Boolean) -> Unit)? = null
     ) {
         val url = (UrlUtils.extractFirstUrl(rawUrl) ?: rawUrl).trim()
@@ -59,7 +62,14 @@ class DownloadScheduler(
                 platform = platform
             )
             taskDao.upsert(entity)
-            dispatchWork(taskId, url, category)
+            dispatchWork(
+                taskId = taskId,
+                url = url,
+                category = category,
+                referer = referer,
+                userAgent = userAgent,
+                cookieHeader = cookieHeader
+            )
             withContext(Dispatchers.Main) {
                 onResult?.invoke(true)
             }
@@ -97,20 +107,29 @@ class DownloadScheduler(
         }
     }
 
-    private suspend fun dispatchWork(taskId: String, url: String, category: VaultCategory) {
+    private suspend fun dispatchWork(
+        taskId: String,
+        url: String,
+        category: VaultCategory,
+        referer: String? = null,
+        userAgent: String? = null,
+        cookieHeader: String? = null
+    ) {
+        val pairs = buildList<Pair<String, Any?>> {
+            add(DownloadWorker.KEY_TASK_ID to taskId)
+            add(DownloadWorker.KEY_URL to url)
+            add(DownloadWorker.KEY_CATEGORY to category.name)
+            if (!referer.isNullOrBlank()) add(DownloadWorker.KEY_REFERER to referer)
+            if (!userAgent.isNullOrBlank()) add(DownloadWorker.KEY_USER_AGENT to userAgent)
+            if (!cookieHeader.isNullOrBlank()) add(DownloadWorker.KEY_COOKIE_HEADER to cookieHeader.take(4096))
+        }
         val request = OneTimeWorkRequestBuilder<DownloadWorker>()
             .setConstraints(
                 Constraints.Builder()
                     .setRequiredNetworkType(NetworkType.CONNECTED)
                     .build()
             )
-            .setInputData(
-                workDataOf(
-                    DownloadWorker.KEY_TASK_ID to taskId,
-                    DownloadWorker.KEY_URL to url,
-                    DownloadWorker.KEY_CATEGORY to category.name
-                )
-            )
+            .setInputData(workDataOf(*pairs.toTypedArray()))
             .addTag("download_$taskId")
             .build()
 
