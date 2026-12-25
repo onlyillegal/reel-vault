@@ -55,6 +55,37 @@ object UrlUtils {
         return host.contains("youtube.com") || host.contains("youtu.be")
     }
 
+    fun isMusicYouTubeUrl(url: String): Boolean {
+        val host = hostOf(url)
+        return host == "music.youtube.com" || host.endsWith(".music.youtube.com")
+    }
+
+    fun extractYouTubePlaylistId(url: String): String? {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return null
+        val host = uri.host?.lowercase()?.removePrefix("www.").orEmpty()
+        if (host != "youtube.com" && host != "m.youtube.com" && host != "music.youtube.com") {
+            return null
+        }
+        val query = uri.rawQuery.orEmpty()
+        return query.split('&')
+            .firstOrNull { it.startsWith("list=", ignoreCase = true) }
+            ?.substringAfter('=')
+            ?.substringBefore('&')
+            ?.takeIf { it.isNotBlank() }
+    }
+
+    /**
+     * Matches youtube.com/playlist?list=... and music.youtube.com/playlist?list=...
+     * Ignores infinite Mix/Radio playlists whose ID starts with "RD".
+     */
+    fun isYouTubePlaylistUrl(url: String): Boolean {
+        val uri = runCatching { URI(url.trim()) }.getOrNull() ?: return false
+        val path = uri.path.orEmpty().lowercase()
+        if (!path.startsWith("/playlist")) return false
+        val listId = extractYouTubePlaylistId(url) ?: return false
+        return !listId.startsWith("RD", ignoreCase = true)
+    }
+
     fun inferExtensionFromUrl(url: String, defaultExt: String): String {
         val clean = url.substringBefore('?').substringBefore('#').lowercase()
         val ext = clean.substringAfterLast('.', "")

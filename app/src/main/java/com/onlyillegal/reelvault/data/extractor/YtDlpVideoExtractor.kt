@@ -2776,6 +2776,74 @@ class YtDlpVideoExtractor(
         }
     }
 
+    override suspend fun expandPlaylistUrls(
+        url: String,
+        cookiesFile: File?
+    ): Result<List<String>> = withContext(Dispatchers.IO) {
+        runCatching {
+            ensureInitialized()
+            val isMusic = UrlUtils.isMusicYouTubeUrl(url)
+            val tempCookieCopy = cookiesFile?.takeIf { it.exists() && it.length() > 10L }?.let { src ->
+                runCatching {
+                    val copy = File.createTempFile("rv_pl_", ".txt", context.cacheDir)
+                    copy.writeText(src.readText())
+                    copy
+                }.getOrNull()
+            }
+            try {
+                val request = YoutubeDLRequest(url).apply {
+                    addOption("--flat-playlist")
+                    addOption("--dump-single-json")
+                    addOption("--no-warnings")
+                    addOption("--no-check-certificates")
+                    addOption("--user-agent", browserUserAgent)
+                    if (tempCookieCopy != null) {
+                        addOption("--cookies", tempCookieCopy.absolutePath)
+                    }
+                }
+                val response = YoutubeDL.getInstance().execute(request, "pl_${url.hashCode()}")
+                val out = response.out.trim()
+                if (out.isBlank()) {
+                    throw ExtractorException(
+                        "Could not read playlist entries",
+                        response.err.take(2000)
+                    )
+                }
+                val jsonStart = out.indexOf('{')
+                if (jsonStart < 0) {
+                    throw ExtractorException(
+                        "Unexpected playlist response",
+                        out.take(2000)
+                    )
+                }
+                val root = JSONObject(out.substring(jsonStart))
+                val entries = root.optJSONArray("entries") ?: JSONArray()
+                val urls = LinkedHashSet<String>()
+                for (i in 0 until entries.length()) {
+                    val entry = entries.optJSONObject(i) ?: continue
+                    val rawUrl = entry.optString("url").trim()
+                    val webpageUrl = entry.optString("webpage_url").trim()
+                    val id = entry.optString("id").trim()
+                    val resolved = when {
+                        rawUrl.startsWith("http://", true) || rawUrl.startsWith("https://", true) -> rawUrl
+                        webpageUrl.startsWith("http://", true) || webpageUrl.startsWith("https://", true) -> webpageUrl
+                        id.isNotBlank() && isMusic -> "https://music.youtube.com/watch?v=$id"
+                        id.isNotBlank() -> "https://www.youtube.com/watch?v=$id"
+                        rawUrl.isNotBlank() && !rawUrl.contains('/') && isMusic -> "https://music.youtube.com/watch?v=$rawUrl"
+                        rawUrl.isNotBlank() && !rawUrl.contains('/') -> "https://www.youtube.com/watch?v=$rawUrl"
+                        else -> ""
+                    }
+                    if (resolved.isNotBlank() && UrlUtils.isValidHttpUrl(resolved)) {
+                        urls.add(resolved)
+                    }
+                }
+                urls.toList()
+            } finally {
+                runCatching { tempCookieCopy?.delete() }
+            }
+        }
+    }
+
     override fun currentVersion(): String? {
         if (!initialized) return null
         return runCatching {

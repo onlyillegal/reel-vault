@@ -159,10 +159,14 @@ class MainActivity : FragmentActivity() {
                     if (isVideoPlaying) musicController.pause()
                 }
 
-                val sfwShorts = remember(sfwAll) { sfwAll.filter { it.isShortVideo } }
+                val sfwShortsAndPhotos = remember(sfwAll) {
+                    sfwAll.filter { it.isShortVideo || it.mediaType == MediaType.PHOTO }
+                }
                 val sfwLongVideos = remember(sfwAll) { sfwAll.filter { it.isLongVideo } }
                 val sfwPhotos = remember(sfwAll) { sfwAll.filter { it.mediaType == MediaType.PHOTO } }
-                val nsfwShorts = remember(nsfwAll) { nsfwAll.filter { it.isShortVideo } }
+                val nsfwShortsAndPhotos = remember(nsfwAll) {
+                    nsfwAll.filter { it.isShortVideo || it.mediaType == MediaType.PHOTO }
+                }
                 val nsfwLongVideos = remember(nsfwAll) { nsfwAll.filter { it.isLongVideo } }
                 val nsfwPhotos = remember(nsfwAll) { nsfwAll.filter { it.mediaType == MediaType.PHOTO } }
 
@@ -252,12 +256,12 @@ class MainActivity : FragmentActivity() {
                     pageCount = { circularVirtualPageCount(nsfwAll.size) }
                 )
                 val sfwPagerState = rememberPagerState(
-                    initialPage = circularStartPage(0, sfwShorts.size),
-                    pageCount = { circularVirtualPageCount(sfwShorts.size) }
+                    initialPage = circularStartPage(0, sfwShortsAndPhotos.size),
+                    pageCount = { circularVirtualPageCount(sfwShortsAndPhotos.size) }
                 )
                 val nsfwPagerState = rememberPagerState(
-                    initialPage = circularStartPage(0, nsfwShorts.size),
-                    pageCount = { circularVirtualPageCount(nsfwShorts.size) }
+                    initialPage = circularStartPage(0, nsfwShortsAndPhotos.size),
+                    pageCount = { circularVirtualPageCount(nsfwShortsAndPhotos.size) }
                 )
 
                 LaunchedEffect(sfwAll.size) {
@@ -270,13 +274,13 @@ class MainActivity : FragmentActivity() {
                         nsfwAllPagerState.scrollToPage(0)
                     }
                 }
-                LaunchedEffect(sfwShorts.size) {
-                    if (sfwShorts.size <= 1 && sfwPagerState.currentPage != 0) {
+                LaunchedEffect(sfwShortsAndPhotos.size) {
+                    if (sfwShortsAndPhotos.size <= 1 && sfwPagerState.currentPage != 0) {
                         sfwPagerState.scrollToPage(0)
                     }
                 }
-                LaunchedEffect(nsfwShorts.size) {
-                    if (nsfwShorts.size <= 1 && nsfwPagerState.currentPage != 0) {
+                LaunchedEffect(nsfwShortsAndPhotos.size) {
+                    if (nsfwShortsAndPhotos.size <= 1 && nsfwPagerState.currentPage != 0) {
                         nsfwPagerState.scrollToPage(0)
                     }
                 }
@@ -608,15 +612,11 @@ class MainActivity : FragmentActivity() {
                                 AddScreen(
                                     tasks = downloadTasks,
                                     onEnqueue = { url, category ->
-                                        scheduler.enqueue(url, category) { queued ->
-                                            val msg = when {
-                                                !queued -> "Already saved in vault"
-                                                category == VaultCategory.NSFW -> "Queued privately"
-                                                category == VaultCategory.MUSIC -> "Queued to Music"
-                                                else -> "Queued to vault"
-                                            }
-                                            showToast(msg)
-                                        }
+                                        scheduler.enqueue(
+                                            rawUrl = url,
+                                            category = category,
+                                            onMessage = ::showToast
+                                        )
                                     },
                                     onOpenBrowser = { showInAppBrowser = true },
                                     onRetry = { scheduler.retry(it) },
@@ -658,9 +658,9 @@ class MainActivity : FragmentActivity() {
                                             onOpenShort = { item ->
                                                 isFullscreen = false
                                                 isLandscapeFullscreen = false
-                                                val idx = sfwShorts.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                val idx = sfwShortsAndPhotos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                                 sfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                scope.launch { sfwPagerState.scrollToPage(circularStartPage(idx, sfwShorts.size)) }
+                                                scope.launch { sfwPagerState.scrollToPage(circularStartPage(idx, sfwShortsAndPhotos.size)) }
                                             },
                                             onOpenLongVideo = { item ->
                                                 isFullscreen = false
@@ -670,7 +670,9 @@ class MainActivity : FragmentActivity() {
                                             onOpenPhoto = { item ->
                                                 isFullscreen = false
                                                 isLandscapeFullscreen = false
-                                                sfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                val idx = sfwShortsAndPhotos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                sfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                scope.launch { sfwPagerState.scrollToPage(circularStartPage(idx, sfwShortsAndPhotos.size)) }
                                             },
                                             onToggleFavorite = ::toggleFavorite,
                                             onSaveToGallery = ::saveItemToGallery,
@@ -717,7 +719,7 @@ class MainActivity : FragmentActivity() {
                                     is SectionViewMode.VideoViewer -> {
                                         VaultFeedScreen(
                                             category = VaultCategory.SFW,
-                                            reels = sfwShorts,
+                                            reels = sfwShortsAndPhotos,
                                             pagerState = sfwPagerState,
                                             player = pooledPlayer,
                                             isMuted = isMuted,
@@ -809,9 +811,9 @@ class MainActivity : FragmentActivity() {
                                                 onOpenShort = { item ->
                                                     isFullscreen = false
                                                     isLandscapeFullscreen = false
-                                                    val idx = nsfwShorts.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                    val idx = nsfwShortsAndPhotos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
                                                     nsfwViewMode = SectionViewMode.VideoViewer(item.id)
-                                                    scope.launch { nsfwPagerState.scrollToPage(circularStartPage(idx, nsfwShorts.size)) }
+                                                    scope.launch { nsfwPagerState.scrollToPage(circularStartPage(idx, nsfwShortsAndPhotos.size)) }
                                                 },
                                                 onOpenLongVideo = { item ->
                                                     isFullscreen = false
@@ -821,7 +823,9 @@ class MainActivity : FragmentActivity() {
                                                 onOpenPhoto = { item ->
                                                     isFullscreen = false
                                                     isLandscapeFullscreen = false
-                                                    nsfwViewMode = SectionViewMode.PhotoViewer(item.id)
+                                                    val idx = nsfwShortsAndPhotos.indexOfFirst { it.id == item.id }.coerceAtLeast(0)
+                                                    nsfwViewMode = SectionViewMode.VideoViewer(item.id)
+                                                    scope.launch { nsfwPagerState.scrollToPage(circularStartPage(idx, nsfwShortsAndPhotos.size)) }
                                                 },
                                                 onToggleFavorite = ::toggleFavorite,
                                                 onSaveToGallery = ::saveItemToGallery,
@@ -868,7 +872,7 @@ class MainActivity : FragmentActivity() {
                                         is SectionViewMode.VideoViewer -> {
                                             VaultFeedScreen(
                                                 category = VaultCategory.NSFW,
-                                                reels = nsfwShorts,
+                                                reels = nsfwShortsAndPhotos,
                                                 pagerState = nsfwPagerState,
                                                 player = pooledPlayer,
                                                 isMuted = isMuted,
@@ -1059,16 +1063,18 @@ class MainActivity : FragmentActivity() {
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                currentMusicTrack?.let { track ->
-                                    MusicMiniPlayerBar(
-                                        track = track,
-                                        isPlaying = isMusicPlaying,
-                                        positionMs = musicPositionMs,
-                                        durationMs = musicDurationMs,
-                                        onOpenNowPlaying = { showNowPlaying = true },
-                                        onTogglePlayPause = { musicController.togglePlayPause() },
-                                        onSkipNext = { musicController.skipNext() }
-                                    )
+                                if (activeTab == VaultTab.MUSIC) {
+                                    currentMusicTrack?.let { track ->
+                                        MusicMiniPlayerBar(
+                                            track = track,
+                                            isPlaying = isMusicPlaying,
+                                            positionMs = musicPositionMs,
+                                            durationMs = musicDurationMs,
+                                            onOpenNowPlaying = { showNowPlaying = true },
+                                            onTogglePlayPause = { musicController.togglePlayPause() },
+                                            onSkipNext = { musicController.skipNext() }
+                                        )
+                                    }
                                 }
                                 LiquidGlassDock(
                                     activeTab = activeTab,
@@ -1106,16 +1112,9 @@ class MainActivity : FragmentActivity() {
                                         category = category,
                                         referer = referer,
                                         userAgent = userAgent,
-                                        cookieHeader = cookieHeader
-                                    ) { queued ->
-                                        val msg = when {
-                                            !queued -> "Already saved in vault"
-                                            category == VaultCategory.NSFW -> "Queued privately"
-                                            category == VaultCategory.MUSIC -> "Queued to Music"
-                                            else -> "Queued to Main Vault"
-                                        }
-                                        showToast(msg)
-                                    }
+                                        cookieHeader = cookieHeader,
+                                        onMessage = ::showToast
+                                    )
                                 }
                             )
                         }
@@ -1153,7 +1152,7 @@ class MainActivity : FragmentActivity() {
                         // Quiet Liquid Glass toast pill
                         val toastBottomPadding = when {
                             isFullscreen -> 28.dp
-                            showDockAndMiniPlayer && currentMusicTrack != null -> 156.dp
+                            showDockAndMiniPlayer && activeTab == VaultTab.MUSIC && currentMusicTrack != null -> 156.dp
                             else -> 88.dp
                         }
                         AnimatedVisibility(

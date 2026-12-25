@@ -1,6 +1,7 @@
 package com.onlyillegal.reelvault.ui.screens
 
 import android.annotation.SuppressLint
+import android.content.ClipboardManager
 import android.content.Context
 import android.graphics.Bitmap
 import android.os.Handler
@@ -50,6 +51,7 @@ import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.SmartDisplay
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -83,9 +85,12 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.onlyillegal.reelvault.data.db.VaultCategory
+import com.onlyillegal.reelvault.data.extractor.UrlUtils
+import com.onlyillegal.reelvault.ui.components.FormatUtils
 import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.components.LocalGlassConfig
 import com.onlyillegal.reelvault.ui.theme.VaultColors
+import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.net.URI
 import java.net.URLEncoder
@@ -101,11 +106,20 @@ data class DetectedStream(
     val host: String,
     val filename: String,
     val score: Int = 0,
-    val isYouTubePage: Boolean = false
+    val isYouTubePage: Boolean = false,
+    val isFromVideoElement: Boolean = false,
+    val isPlaying: Boolean = false,
+    val durationSec: Double = 0.0,
+    val videoWidth: Int = 0,
+    val videoHeight: Int = 0,
+    val readyState: Int = 0,
+    val area: Double = 0.0,
+    val isVisible: Boolean = false,
+    val hintText: String = ""
 )
 
 internal fun loadAdblockHosts(context: Context): HashSet<String> {
-    val hosts = HashSet<String>(128)
+    val hosts = HashSet<String>(256)
     runCatching {
         context.assets.open("adblock_hosts.txt").bufferedReader().useLines { lines ->
             lines.forEach { raw ->
@@ -127,6 +141,13 @@ internal fun isBlockedAdHost(host: String?, blocklist: Set<String>): Boolean {
         candidate = candidate.substringAfter('.')
     }
     return false
+}
+
+private fun isBlockedAdPath(lowerUrl: String): Boolean {
+    val adPathPatterns = listOf(
+        "/ads/", "/adserver", "/popunder", "/vast", "/vpaid", "/prebid", "pagead"
+    )
+    return adPathPatterns.any { lowerUrl.contains(it) }
 }
 
 private fun resolveBrowserInput(raw: String): String {
@@ -155,7 +176,7 @@ private fun isYouTubeVideoPageUrl(rawUrl: String): Boolean {
         host == "youtu.be" -> path.length > 1
         host == "youtube.com" || host == "m.youtube.com" || host == "music.youtube.com" ->
             (path == "/watch" && query.contains("v=")) ||
-                path.startsWith("/shorts/") && path.length > "/shorts/".length
+                (path.startsWith("/shorts/") && path.length > "/shorts/".length)
         else -> false
     }
 }
@@ -181,20 +202,62 @@ private fun isJunkStreamUrl(lowerFullUrl: String, host: String): Boolean {
     if (host.contains("googlevideo.com")) return true
     val junkTokens = listOf(
         "sprite", "storyboard", "thumb", "thumbnail", "preview", "teaser",
-        "poster", "avatar", "favicon", "analytics", "beacon", "pixel",
-        "1x1", "blank", "placeholder", "doubleclick", "googlesyndication",
+        "trailer", "poster", "avatar", "favicon", "analytics", "beacon",
+        "pixel", "1x1", "blank", "placeholder", "doubleclick", "googlesyndication",
         "adserver", "s150x150", "s240x240", "144p", "240p", "160x", "320x"
     )
-    return junkTokens.any { lowerFullUrl.contains(it) }
+    return junkTokens.any { lowerFullUrl.contains(it) } || isBlockedAdPath(lowerFullUrl)
 }
 
-private fun computeStreamScore(badge: String, lowerFullUrl: String, filename: String): Int {
-    var score = when (badge) {
+private fun buildStreamHint(
+    isPlaying: Boolean,
+    videoHeight: Int,
+    durationSec: Double
+): String {
+    val parts = mutableListOf<String>()
+    if (isPlaying) parts.add("Playing")
+    if (videoHeight >= 2160) parts.add("4K")
+    else if (videoHeight >= 1440) parts.add("1440p")
+    else if (videoHeight >= 1000) parts.add("1080p")
+    else if (videoHeight >= 700) parts.add("720p")
+    else if (videoHeight >= 460) parts.add("480p")
+    else if (videoHeight >= 300) parts.add("360p")
+    if (durationSec >= 1.0) {
+        parts.add(FormatUtils.formatDuration((durationSec * 1000.0).toLong()))
+    }
+    return parts.joinToString(" · ")
+}
+
+private fun computeStreamScore(
+    badge: String,
+    lowerFullUrl: String,
+    filename: String,
+    isFromVideoElement: Boolean = false,
+    isPlaying: Boolean = false,
+    readyState: Int = 0,
+    durationSec: Double = 0.0,
+    videoHeight: Int = 0,
+    area: Double = 0.0,
+    isVisible: Boolean = false
+): Int {
+    if (badge == "YT") return 10_000
+    var score = if (isFromVideoElement) 1000 else when (badge) {
         "HLS" -> 520
         "MP4" -> 500
         "WEBM" -> 420
         "DASH" -> 400
         else -> 100
+    }
+    if (isFromVideoElement) {
+        if (isPlaying) score += 1500
+        if (isVisible) score += 600
+        if (readyState >= 2) score += 400
+        if (durationSec > 0.0) {
+            score += durationSec.toInt().coerceAtMost(800)
+            if (durationSec < 5.0) score -= 700
+        }
+        score += (area / 500.0).toInt().coerceIn(0, 600)
+        score += videoHeight.coerceIn(0, 400)
     }
     val lowerName = filename.lowercase()
     if (lowerName.contains("master") || lowerName.contains("playlist")) score += 80
@@ -206,7 +269,18 @@ private fun computeStreamScore(badge: String, lowerFullUrl: String, filename: St
     return score
 }
 
-private fun classifyMediaStream(rawUrl: String, adblockHosts: Set<String>): DetectedStream? {
+private fun classifyMediaStream(
+    rawUrl: String,
+    adblockHosts: Set<String>,
+    isFromVideoElement: Boolean = false,
+    isPlaying: Boolean = false,
+    readyState: Int = 0,
+    durationSec: Double = 0.0,
+    videoWidth: Int = 0,
+    videoHeight: Int = 0,
+    area: Double = 0.0,
+    isVisible: Boolean = false
+): DetectedStream? {
     val trimmed = rawUrl.trim()
     if (!trimmed.startsWith("http://", ignoreCase = true) &&
         !trimmed.startsWith("https://", ignoreCase = true)
@@ -224,15 +298,16 @@ private fun classifyMediaStream(rawUrl: String, adblockHosts: Set<String>): Dete
             badge = "YT",
             host = host,
             filename = "Main Video",
-            score = 1000,
-            isYouTubePage = true
+            score = 10_000,
+            isYouTubePage = true,
+            hintText = "YouTube page"
         )
     }
 
     val uri = runCatching { URI(trimmed) }.getOrNull()
     val host = uri?.host?.lowercase()?.removePrefix("www.").orEmpty().ifBlank { "stream" }
 
-    // Filter out ad hosts and raw googlevideo.com chunk/playback URLs
+    // Filter out ad hosts, ad paths, junk URLs, and raw googlevideo.com chunk/playback URLs
     if (isBlockedAdHost(host, adblockHosts)) return null
 
     val lowerFull = trimmed.lowercase()
@@ -261,27 +336,65 @@ private fun classifyMediaStream(rawUrl: String, adblockHosts: Set<String>): Dete
         lower.endsWith(".webm") -> "WEBM"
         lower.endsWith(".m3u8") -> "HLS"
         lower.endsWith(".mpd") -> "DASH"
+        isFromVideoElement -> "MP4"
         else -> return null
     }
 
     val rawName = cleanUrl.substringAfterLast('/').ifBlank { "media.${badge.lowercase()}" }
+    val hint = buildStreamHint(isPlaying, videoHeight, durationSec)
     return DetectedStream(
         url = trimmed,
         cleanUrl = cleanUrl.lowercase(),
         badge = badge,
         host = host,
         filename = rawName.take(64),
-        score = computeStreamScore(badge, lowerFull, rawName)
+        score = computeStreamScore(
+            badge = badge,
+            lowerFullUrl = lowerFull,
+            filename = rawName,
+            isFromVideoElement = isFromVideoElement,
+            isPlaying = isPlaying,
+            readyState = readyState,
+            durationSec = durationSec,
+            videoHeight = videoHeight,
+            area = area,
+            isVisible = isVisible
+        ),
+        isFromVideoElement = isFromVideoElement,
+        isPlaying = isPlaying,
+        durationSec = durationSec,
+        videoWidth = videoWidth,
+        videoHeight = videoHeight,
+        readyState = readyState,
+        area = area,
+        isVisible = isVisible,
+        hintText = hint
     )
 }
 
 private class GrabberJsBridge(
-    private val onUrlFound: (String) -> Unit
+    private val onUrlFound: (String) -> Unit,
+    private val onVideoMeta: (String) -> Unit,
+    private val onCopiedText: (String) -> Unit
 ) {
     @JavascriptInterface
     fun reportMedia(url: String?) {
         if (!url.isNullOrBlank()) {
             onUrlFound(url)
+        }
+    }
+
+    @JavascriptInterface
+    fun reportVideoMeta(json: String?) {
+        if (!json.isNullOrBlank()) {
+            onVideoMeta(json)
+        }
+    }
+
+    @JavascriptInterface
+    fun reportCopiedUrl(text: String?) {
+        if (!text.isNullOrBlank()) {
+            onCopiedText(text)
         }
     }
 }
@@ -301,22 +414,128 @@ private const val MEDIA_SCAN_JS = """
           window.ReelVaultGrabber.reportMedia(href);
         }
       }
-      var els = document.querySelectorAll('video, video source, source');
-      for (var i = 0; i < els.length; i++) {
-        var el = els[i];
-        var src = el.currentSrc || el.src || el.getAttribute('src');
+      var vids = document.querySelectorAll('video');
+      var vw = window.innerWidth || document.documentElement.clientWidth || 1000;
+      var vh = window.innerHeight || document.documentElement.clientHeight || 1000;
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i];
+        var src = v.currentSrc || v.src || v.getAttribute('src');
+        if (!src) {
+          var sEl = v.querySelector('source[src]');
+          if (sEl) src = sEl.src || sEl.getAttribute('src');
+        }
         if (src && src.indexOf('http') === 0 && src.indexOf('googlevideo.com') === -1 && window.ReelVaultGrabber) {
-          window.ReelVaultGrabber.reportMedia(src);
+          var isMutedLoop = Boolean(v.muted && v.loop);
+          if (!isMutedLoop) {
+            var rect = v.getBoundingClientRect ? v.getBoundingClientRect() : { width: 0, height: 0, top: 0, left: 0, bottom: 0, right: 0 };
+            var area = Math.max(0, rect.width) * Math.max(0, rect.height);
+            var visible = rect.width >= 80 && rect.height >= 50 && rect.bottom > 0 && rect.right > 0 && rect.top < vh && rect.left < vw;
+            var dur = (typeof v.duration === 'number' && isFinite(v.duration) && v.duration > 0) ? v.duration : 0;
+            var payload = {
+              url: src,
+              isPlaying: Boolean(!v.paused && !v.ended && (v.readyState || 0) >= 2),
+              readyState: v.readyState || 0,
+              duration: dur,
+              width: v.videoWidth || 0,
+              height: v.videoHeight || 0,
+              area: area,
+              visible: visible,
+              isMutedLoop: false
+            };
+            window.ReelVaultGrabber.reportVideoMeta(JSON.stringify(payload));
+          }
+        }
+      }
+      var sources = document.querySelectorAll('source');
+      for (var j = 0; j < sources.length; j++) {
+        var se = sources[j];
+        var p = se.parentElement;
+        if (p && p.tagName && p.tagName.toLowerCase() === 'video') continue;
+        var ssrc = se.src || se.getAttribute('src');
+        if (ssrc && ssrc.indexOf('http') === 0 && ssrc.indexOf('googlevideo.com') === -1 && window.ReelVaultGrabber) {
+          window.ReelVaultGrabber.reportMedia(ssrc);
         }
       }
     }
+
+    function hideAdOverlays() {
+      try {
+        var candidates = document.querySelectorAll('div, a, section, aside');
+        var vw = window.innerWidth || 1000;
+        var vh = window.innerHeight || 1000;
+        for (var i = 0; i < candidates.length; i++) {
+          var el = candidates[i];
+          if (el.querySelector && el.querySelector('video')) continue;
+          var st = window.getComputedStyle ? window.getComputedStyle(el) : null;
+          if (!st) continue;
+          if (st.position === 'fixed') {
+            var z = parseInt(st.zIndex, 10);
+            if (!isNaN(z) && z >= 9999) {
+              var r = el.getBoundingClientRect();
+              if (r.width >= vw * 0.75 && r.height >= vh * 0.75) {
+                var bg = st.backgroundColor || '';
+                var op = parseFloat(st.opacity || '1');
+                if (op === 0 || bg === 'transparent' || bg.indexOf('rgba') === 0 && bg.indexOf(', 0)') !== -1) {
+                  el.style.setProperty('display', 'none', 'important');
+                  el.style.setProperty('pointer-events', 'none', 'important');
+                }
+              }
+            }
+          }
+        }
+      } catch (e) {}
+    }
+
+    if (!window.__rvAdStyleInjected) {
+      window.__rvAdStyleInjected = true;
+      try {
+        window.open = function() { return null; };
+      } catch (e) {}
+      var style = document.createElement('style');
+      style.id = 'rv-adblock-style';
+      style.textContent = 'ins.adsbygoogle, [id^="div-gpt-ad"], [class*="ad-banner"], [class*="popunder"], [id*="popunder"], [class*="ad-overlay"] { display: none !important; visibility: hidden !important; pointer-events: none !important; }';
+      (document.head || document.documentElement).appendChild(style);
+    }
+
+    if (!window.__rvClipboardHooked) {
+      window.__rvClipboardHooked = true;
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        var origWrite = navigator.clipboard.writeText.bind(navigator.clipboard);
+        navigator.clipboard.writeText = function(text) {
+          try {
+            if (text && window.ReelVaultGrabber) {
+              window.ReelVaultGrabber.reportCopiedUrl(String(text));
+            }
+          } catch (e) {}
+          return origWrite(text);
+        };
+      }
+      if (typeof document.execCommand === 'function') {
+        var origExec = document.execCommand.bind(document);
+        document.execCommand = function(cmd) {
+          var res = origExec.apply(document, arguments);
+          try {
+            if (String(cmd).toLowerCase() === 'copy' && window.ReelVaultGrabber) {
+              var sel = window.getSelection ? String(window.getSelection()) : '';
+              if (sel) window.ReelVaultGrabber.reportCopiedUrl(sel);
+            }
+          } catch (e) {}
+          return res;
+        };
+      }
+    }
+
     scan();
+    hideAdOverlays();
+
     if (!window.__rvObserverInstalled && document.body && window.MutationObserver) {
       window.__rvObserverInstalled = true;
-      var mo = new MutationObserver(function() { scan(); });
+      var mo = new MutationObserver(function() { scan(); hideAdOverlays(); });
       mo.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['src'] });
       window.addEventListener('yt-navigate-finish', scan);
       window.addEventListener('popstate', scan);
+      document.addEventListener('play', scan, true);
+      document.addEventListener('loadedmetadata', scan, true);
     }
   } catch (e) {}
 })();
@@ -324,11 +543,10 @@ private const val MEDIA_SCAN_JS = """
 
 /**
  * Minimal dark AMOLED In-App Browser with:
- * - Default-ON host-based adblocker (assets/adblock_hosts.txt)
- * - Popup blocking (WebChromeClient.onCreateWindow -> false)
+ * - Strengthened host, path, redirect, popunder, and CSS/overlay adblocker (ON by default)
+ * - Copy-Link-to-Save prompt (ClipboardManager listener + JS clipboard hooks + top bar Share button)
  * - YouTube SPA/page detection pinning current video as #1 ("Main Video")
- * - Non-DRM media sniffing via shouldInterceptRequest + JS <video>/<source> observer with ranking & junk filtering
- * - Floating "Download (N)" grabber pill -> bottom sheet with Main Video pinned and extra streams collapsed
+ * - Runtime <video>-scored media sniffing with concise hints (Playing · 1080p · 4:12)
  */
 @SuppressLint("SetJavaScriptEnabled")
 @OptIn(ExperimentalMaterial3Api::class)
@@ -360,6 +578,8 @@ fun InAppBrowserScreen(
     var canGoForward by remember { mutableStateOf(false) }
     var showStreamsSheet by remember { mutableStateOf(false) }
     var showExtraStreams by remember { mutableStateOf(false) }
+    var copyPromptUrl by remember { mutableStateOf<String?>(null) }
+    var lastPromptedUrl by remember { mutableStateOf<String?>(null) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
     val detectedStreams = remember { mutableStateListOf<DetectedStream>() }
@@ -371,23 +591,77 @@ fun InAppBrowserScreen(
         }
     }
 
-    fun recordStream(rawUrl: String) {
-        val stream = classifyMediaStream(rawUrl, adblockHosts) ?: return
+    fun mergeStream(stream: DetectedStream) {
         mainHandler.post {
             val existingIdx = detectedStreams.indexOfFirst { it.cleanUrl == stream.cleanUrl }
             if (existingIdx >= 0) {
-                if (stream.isYouTubePage && detectedStreams[existingIdx].url != stream.url) {
+                val prev = detectedStreams[existingIdx]
+                val shouldReplace = when {
+                    stream.isYouTubePage && prev.url != stream.url -> true
+                    stream.isFromVideoElement && (!prev.isFromVideoElement || stream.score >= prev.score || stream.isPlaying != prev.isPlaying) -> true
+                    else -> stream.score > prev.score
+                }
+                if (shouldReplace) {
                     detectedStreams[existingIdx] = stream
                     sortAndCapStreams()
                 }
                 return@post
             }
-            // If navigating to a new YouTube video page via SPA, replace any previous pinned YT page
             if (stream.isYouTubePage) {
                 detectedStreams.removeAll { it.isYouTubePage }
             }
             detectedStreams.add(stream)
             sortAndCapStreams()
+        }
+    }
+
+    fun recordStream(rawUrl: String) {
+        val stream = classifyMediaStream(rawUrl, adblockHosts) ?: return
+        mergeStream(stream)
+    }
+
+    fun recordVideoMeta(rawJson: String) {
+        val obj = runCatching { JSONObject(rawJson) }.getOrNull() ?: return
+        if (obj.optBoolean("isMutedLoop", false)) return
+        val url = obj.optString("url")
+        val stream = classifyMediaStream(
+            rawUrl = url,
+            adblockHosts = adblockHosts,
+            isFromVideoElement = true,
+            isPlaying = obj.optBoolean("isPlaying", false),
+            readyState = obj.optInt("readyState", 0),
+            durationSec = obj.optDouble("duration", 0.0).let { if (it.isFinite() && it > 0.0) it else 0.0 },
+            videoWidth = obj.optInt("width", 0),
+            videoHeight = obj.optInt("height", 0),
+            area = obj.optDouble("area", 0.0).let { if (it.isFinite() && it > 0.0) it else 0.0 },
+            isVisible = obj.optBoolean("visible", false)
+        ) ?: return
+        mergeStream(stream)
+    }
+
+    fun maybePromptCopiedUrl(rawText: String?, force: Boolean = false) {
+        val url = UrlUtils.extractFirstUrl(rawText) ?: return
+        if (!UrlUtils.isValidHttpUrl(url)) return
+        if (!force && url == lastPromptedUrl) return
+        mainHandler.post {
+            if (!force && url == copyPromptUrl) return@post
+            lastPromptedUrl = url
+            copyPromptUrl = url
+        }
+    }
+
+    // Observe newly copied http(s) URLs while the browser is active
+    DisposableEffect(context) {
+        val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+        val listener = ClipboardManager.OnPrimaryClipChangedListener {
+            val clipText = runCatching {
+                cm?.primaryClip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(context)?.toString()
+            }.getOrNull()
+            maybePromptCopiedUrl(clipText, force = false)
+        }
+        runCatching { cm?.addPrimaryClipChangedListener(listener) }
+        onDispose {
+            runCatching { cm?.removePrimaryClipChangedListener(listener) }
         }
     }
 
@@ -486,6 +760,16 @@ fun InAppBrowserScreen(
                     )
                 }
 
+                // Share / Save current page link button
+                ToolbarIconButton(
+                    icon = Icons.Rounded.Share,
+                    contentDescription = "Save current link",
+                    onClick = {
+                        val active = webViewRef?.url?.takeIf { it.isNotBlank() } ?: currentPageUrl
+                        maybePromptCopiedUrl(active, force = true)
+                    }
+                )
+
                 // Adblock shield toggle (ON by default)
                 Box(
                     modifier = Modifier
@@ -556,7 +840,11 @@ fun InAppBrowserScreen(
                             displayZoomControls = false
                         }
                         addJavascriptInterface(
-                            GrabberJsBridge { foundUrl -> recordStream(foundUrl) },
+                            GrabberJsBridge(
+                                onUrlFound = { foundUrl -> recordStream(foundUrl) },
+                                onVideoMeta = { json -> recordVideoMeta(json) },
+                                onCopiedText = { copied -> maybePromptCopiedUrl(copied, force = true) }
+                            ),
                             "ReelVaultGrabber"
                         )
                         webChromeClient = object : WebChromeClient() {
@@ -581,14 +869,17 @@ fun InAppBrowserScreen(
                             ): WebResourceResponse? {
                                 val reqUri = request?.url ?: return null
                                 val host = reqUri.host
-                                if (adblockEnabledRef.get() && isBlockedAdHost(host, adblockHosts)) {
+                                val reqStr = reqUri.toString()
+                                if (adblockEnabledRef.get() &&
+                                    (isBlockedAdHost(host, adblockHosts) || isBlockedAdPath(reqStr.lowercase()))
+                                ) {
                                     return WebResourceResponse(
                                         "text/plain",
                                         "utf-8",
                                         ByteArrayInputStream(ByteArray(0))
                                     )
                                 }
-                                recordStream(reqUri.toString())
+                                recordStream(reqStr)
                                 return null
                             }
 
@@ -596,8 +887,15 @@ fun InAppBrowserScreen(
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val scheme = request?.url?.scheme?.lowercase().orEmpty()
-                                return scheme != "http" && scheme != "https"
+                                val reqUri = request?.url ?: return false
+                                val scheme = reqUri.scheme?.lowercase().orEmpty()
+                                if (scheme != "http" && scheme != "https") {
+                                    return true // Block intent:// and spam schemes
+                                }
+                                if (adblockEnabledRef.get() && isBlockedAdHost(reqUri.host, adblockHosts)) {
+                                    return true // Block redirects to ad/popunder hosts
+                                }
+                                return false
                             }
 
                             override fun doUpdateVisitedHistory(
@@ -819,8 +1117,9 @@ fun InAppBrowserScreen(
                                         verticalAlignment = Alignment.CenterVertically,
                                         horizontalArrangement = Arrangement.spacedBy(6.dp)
                                     ) {
+                                        val isRealMain = isMain && (stream.isYouTubePage || stream.isFromVideoElement)
                                         Text(
-                                            text = if (isMain) "Main Video" else stream.filename,
+                                            text = if (isRealMain) "Main Video" else stream.filename,
                                             style = MaterialTheme.typography.bodySmall.copy(fontWeight = FontWeight.SemiBold),
                                             color = VaultColors.TextPrimary,
                                             maxLines = 1,
@@ -835,10 +1134,20 @@ fun InAppBrowserScreen(
                                             )
                                         }
                                     }
+                                    val subtitle = buildString {
+                                        append(stream.host)
+                                        if (stream.hintText.isNotBlank()) {
+                                            append(" · ")
+                                            append(stream.hintText)
+                                        } else if (isMain && stream.isFromVideoElement) {
+                                            append(" · ")
+                                            append(stream.filename)
+                                        }
+                                    }
                                     Text(
-                                        text = if (isMain && !stream.isYouTubePage) "${stream.host} · ${stream.filename}" else stream.host,
+                                        text = subtitle,
                                         style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
-                                        color = VaultColors.TextSecondary,
+                                        color = if (stream.isPlaying) VaultColors.SavedCheck else VaultColors.TextSecondary,
                                         maxLines = 1,
                                         overflow = TextOverflow.Ellipsis
                                     )
@@ -920,6 +1229,110 @@ fun InAppBrowserScreen(
                     }
                 }
                 Spacer(modifier = Modifier.height(12.dp))
+            }
+        }
+    }
+
+    // Copy-Link-to-Save / Share-Current-Link prompt sheet
+    copyPromptUrl?.let { targetUrl ->
+        val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+        val isYtMusicPlaylist = UrlUtils.isYouTubePlaylistUrl(targetUrl) && UrlUtils.isMusicYouTubeUrl(targetUrl)
+        ModalBottomSheet(
+            onDismissRequest = { copyPromptUrl = null },
+            sheetState = sheetState,
+            containerColor = VaultColors.ElevatedSheet,
+            contentColor = VaultColors.TextPrimary,
+            scrimColor = Color.Black.copy(alpha = 0.65f)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .navigationBarsPadding()
+                    .padding(horizontal = 20.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text(
+                    text = "Save link to:",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = VaultColors.TextPrimary
+                )
+                Text(
+                    text = targetUrl,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = VaultColors.TextSecondary,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+                if (isYtMusicPlaylist) {
+                    Text(
+                        text = "YouTube Music playlist · defaults to Music",
+                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                        color = VaultColors.SavedCheck
+                    )
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    StreamDestButton(
+                        icon = Icons.Rounded.SmartDisplay,
+                        label = "Vault",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val ref = webViewRef?.url ?: currentPageUrl
+                            val ua = webViewRef?.settings?.userAgentString
+                            val cookie = runCatching {
+                                CookieManager.getInstance().getCookie(targetUrl)
+                            }.getOrNull()
+                            val dest = if (isYtMusicPlaylist) VaultCategory.MUSIC else VaultCategory.SFW
+                            copyPromptUrl = null
+                            onDownloadStream(targetUrl, dest, ref, ua, cookie)
+                        }
+                    )
+                    StreamDestButton(
+                        icon = Icons.Rounded.Lock,
+                        label = "Private",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val ref = webViewRef?.url ?: currentPageUrl
+                            val ua = webViewRef?.settings?.userAgentString
+                            val cookie = runCatching {
+                                CookieManager.getInstance().getCookie(targetUrl)
+                            }.getOrNull()
+                            copyPromptUrl = null
+                            onDownloadStream(targetUrl, VaultCategory.NSFW, ref, ua, cookie)
+                        }
+                    )
+                    StreamDestButton(
+                        icon = Icons.Rounded.MusicNote,
+                        label = "Music",
+                        modifier = Modifier.weight(1f),
+                        onClick = {
+                            val ref = webViewRef?.url ?: currentPageUrl
+                            val ua = webViewRef?.settings?.userAgentString
+                            val cookie = runCatching {
+                                CookieManager.getInstance().getCookie(targetUrl)
+                            }.getOrNull()
+                            copyPromptUrl = null
+                            onDownloadStream(targetUrl, VaultCategory.MUSIC, ref, ua, cookie)
+                        }
+                    )
+                }
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable { copyPromptUrl = null }
+                        .padding(vertical = 10.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "Cancel",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = VaultColors.TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.height(6.dp))
             }
         }
     }

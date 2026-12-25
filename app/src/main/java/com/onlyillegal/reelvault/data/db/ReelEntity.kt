@@ -49,11 +49,19 @@ data class ReelEntity(
     val slideCount: Int
         get() = allMediaPaths().size
 
+    val isRedditItem: Boolean
+        get() = platform.equals("Reddit", ignoreCase = true) ||
+            sourceUrl.contains("reddit.com", ignoreCase = true) ||
+            sourceUrl.contains("redd.it", ignoreCase = true) ||
+            sourceUrl.contains("v.redd.it", ignoreCase = true) ||
+            sourceUrl.contains("redgifs.com", ignoreCase = true)
+
     /**
-     * Horizontal videos (width > height) are classified as Long/Video; vertical/square as Short.
+     * Horizontal non-Reddit videos (width > height) are classified as Long/Video.
+     * All Reddit items (regardless of aspect ratio/duration) and vertical/square videos are Shorts.
      */
     val isLongVideo: Boolean
-        get() = mediaType == MediaType.VIDEO && width > 0 && height > 0 && width > height
+        get() = mediaType == MediaType.VIDEO && !isRedditItem && width > 0 && height > 0 && width > height
 
     val isShortVideo: Boolean
         get() = mediaType == MediaType.VIDEO && !isLongVideo

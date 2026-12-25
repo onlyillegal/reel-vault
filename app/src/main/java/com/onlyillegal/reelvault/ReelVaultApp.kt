@@ -12,6 +12,7 @@ import com.onlyillegal.reelvault.worker.DownloadScheduler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 
 class ReelVaultApp : Application() {
@@ -50,7 +51,10 @@ class ReelVaultApp : Application() {
             taskDao = database.downloadTaskDao(),
             reelDao = database.reelDao(),
             extractor = extractor,
-            appScope = appScope
+            appScope = appScope,
+            secureCookieStore = secureCookieStore,
+            tempDir = storageManager.tempDir,
+            cookiesEnabledProvider = { preferences.settingsFlow.first().cookiesEnabled }
         )
 
         DirectShareHelper.publishShortcuts(this)

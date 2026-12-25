@@ -337,7 +337,23 @@ fun AddScreen(
                         }
                     }
 
-                    Spacer(modifier = Modifier.height(14.dp))
+                    Spacer(modifier = Modifier.height(10.dp))
+
+                    val extractedPreviewUrl = UrlUtils.extractFirstUrl(urlText)
+                    if (extractedPreviewUrl != null && UrlUtils.isYouTubePlaylistUrl(extractedPreviewUrl)) {
+                        Text(
+                            text = if (UrlUtils.isMusicYouTubeUrl(extractedPreviewUrl)) {
+                                "YouTube Music playlist · defaults to Music"
+                            } else {
+                                "YouTube playlist detected · queues all items"
+                            },
+                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 11.sp),
+                            color = VaultColors.TextSecondary,
+                            modifier = Modifier.padding(bottom = 8.dp)
+                        )
+                    } else {
+                        Spacer(modifier = Modifier.height(4.dp))
+                    }
 
                     Row(
                         modifier = Modifier.fillMaxWidth(),

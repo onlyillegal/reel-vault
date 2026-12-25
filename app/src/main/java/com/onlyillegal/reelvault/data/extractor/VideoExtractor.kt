@@ -39,5 +39,10 @@ interface VideoExtractor {
 
     suspend fun resetBinariesAndUpdate(): Result<String>
 
+    suspend fun expandPlaylistUrls(
+        url: String,
+        cookiesFile: File?
+    ): Result<List<String>> = Result.success(emptyList())
+
     fun currentVersion(): String?
 }

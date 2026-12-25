@@ -216,15 +216,19 @@ fun VaultGridScreen(
         }
     }
 
-    val shortsOnly = remember(scopedItems) { scopedItems.filter { it.isShortVideo } }
+    val shortsOnly = remember(scopedItems) {
+        scopedItems.filter { it.isShortVideo || (it.isRedditItem && it.mediaType == MediaType.PHOTO) }
+    }
     val videosOnly = remember(scopedItems) { scopedItems.filter { it.isLongVideo } }
     val photosOnly = remember(scopedItems) { scopedItems.filter { it.mediaType == MediaType.PHOTO } }
+    val mixedShortsAndPhotos = remember(scopedItems) {
+        scopedItems.filter { it.isShortVideo || it.mediaType == MediaType.PHOTO }
+    }
 
-    val homeFeedEntries = remember(videosOnly, shortsOnly, photosOnly) {
+    val homeFeedEntries = remember(videosOnly, mixedShortsAndPhotos) {
         buildHomeFeedEntries(
             longVideos = videosOnly,
-            shorts = shortsOnly,
-            photos = photosOnly
+            shortsAndPhotos = mixedShortsAndPhotos
         )
     }
 
@@ -536,16 +540,18 @@ fun VaultGridScreen(
                                                 items = entry.items,
                                                 showBadges = showBadges,
                                                 selectedIds = selectedIds,
-                                                onShortClick = { short ->
+                                                onShortClick = { item ->
                                                     if (inSelectionMode) {
-                                                        selectedIds = if (short.id in selectedIds) selectedIds - short.id else selectedIds + short.id
+                                                        selectedIds = if (item.id in selectedIds) selectedIds - item.id else selectedIds + item.id
+                                                    } else if (item.mediaType == MediaType.PHOTO) {
+                                                        onOpenPhoto(item)
                                                     } else {
-                                                        onOpenShort(short)
+                                                        onOpenShort(item)
                                                     }
                                                 },
-                                                onShortLongClick = { short ->
+                                                onShortLongClick = { item ->
                                                     haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                                    selectedIds = selectedIds + short.id
+                                                    selectedIds = selectedIds + item.id
                                                 }
                                             )
                                         }
@@ -884,28 +890,23 @@ fun VaultGridScreen(
 
 private fun buildHomeFeedEntries(
     longVideos: List<ReelEntity>,
-    shorts: List<ReelEntity>,
-    photos: List<ReelEntity>
+    shortsAndPhotos: List<ReelEntity>
 ): List<HomeFeedEntry> {
     val entries = mutableListOf<HomeFeedEntry>()
     var vIdx = 0
-    var sIdx = 0
-    var pIdx = 0
+    var spIdx = 0
     var shelfCount = 0
 
-    while (vIdx < longVideos.size || sIdx < shorts.size || pIdx < photos.size) {
+    while (vIdx < longVideos.size || spIdx < shortsAndPhotos.size) {
         repeat(if (vIdx == 0) 2 else 1) {
             if (vIdx < longVideos.size) {
                 entries.add(HomeFeedEntry.LongVideo(longVideos[vIdx++]))
             }
         }
-        if (sIdx < shorts.size) {
-            val end = (sIdx + 4).coerceAtMost(shorts.size)
-            entries.add(HomeFeedEntry.ShortsShelf(shelfCount++, shorts.subList(sIdx, end)))
-            sIdx = end
-        }
-        if (pIdx < photos.size) {
-            entries.add(HomeFeedEntry.PhotoCard(photos[pIdx++]))
+        if (spIdx < shortsAndPhotos.size) {
+            val end = (spIdx + 4).coerceAtMost(shortsAndPhotos.size)
+            entries.add(HomeFeedEntry.ShortsShelf(shelfCount++, shortsAndPhotos.subList(spIdx, end)))
+            spIdx = end
         }
     }
     return entries
@@ -1169,19 +1170,55 @@ private fun ShortsShelfBlock(
                                     )
                                 )
                         )
-                        if (showBadges && short.durationMs > 0L) {
-                            Box(
-                                modifier = Modifier
-                                    .align(Alignment.TopEnd)
-                                    .padding(6.dp)
-                                    .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
-                                    .padding(horizontal = 5.dp, vertical = 2.dp)
-                            ) {
-                                Text(
-                                    text = FormatUtils.formatDuration(short.durationMs),
-                                    style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
-                                    color = Color.White
-                                )
+                        if (showBadges) {
+                            if (short.mediaType == MediaType.PHOTO) {
+                                Row(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp),
+                                    verticalAlignment = Alignment.CenterVertically
+                                ) {
+                                    if (short.isCarousel) {
+                                        Icon(
+                                            imageVector = Icons.Rounded.Collections,
+                                            contentDescription = null,
+                                            tint = Color.White,
+                                            modifier = Modifier.size(10.dp)
+                                        )
+                                        Spacer(modifier = Modifier.width(3.dp))
+                                        Text(
+                                            text = "${short.slideCount}",
+                                            style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                            color = Color.White
+                                        )
+                                    } else {
+                                        Text(
+                                            text = "IMG",
+                                            style = MaterialTheme.typography.labelMedium.copy(
+                                                fontSize = 9.sp,
+                                                fontWeight = FontWeight.SemiBold,
+                                                letterSpacing = 0.4.sp
+                                            ),
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                            } else if (short.durationMs > 0L) {
+                                Box(
+                                    modifier = Modifier
+                                        .align(Alignment.TopEnd)
+                                        .padding(6.dp)
+                                        .background(Color.Black.copy(alpha = 0.65f), RoundedCornerShape(5.dp))
+                                        .padding(horizontal = 5.dp, vertical = 2.dp)
+                                ) {
+                                    Text(
+                                        text = FormatUtils.formatDuration(short.durationMs),
+                                        style = MaterialTheme.typography.labelMedium.copy(fontSize = 10.sp),
+                                        color = Color.White
+                                    )
+                                }
                             }
                         }
                         Text(

@@ -212,15 +212,18 @@ class ShareReceiverActivity : ComponentActivity() {
     private fun enqueueAndClose(url: String, category: VaultCategory) {
         val app = application as ReelVaultApp
         val appCtx = applicationContext
-        app.downloadScheduler.enqueue(url, category) { queued ->
-            val msg = when {
-                !queued -> "Already saved in vault"
-                category == VaultCategory.NSFW -> "Queued privately"
-                category == VaultCategory.MUSIC -> "Queued to Music"
-                else -> "Queued to vault"
-            }
-            Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+        val targetCategory = if (UrlUtils.isYouTubePlaylistUrl(url) && UrlUtils.isMusicYouTubeUrl(url) && category == VaultCategory.SFW) {
+            VaultCategory.MUSIC
+        } else {
+            category
         }
+        app.downloadScheduler.enqueue(
+            rawUrl = url,
+            category = targetCategory,
+            onMessage = { msg ->
+                Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
+            }
+        )
         finish()
         overridePendingTransition(0, 0)
     }
