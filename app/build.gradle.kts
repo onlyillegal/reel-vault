@@ -23,8 +23,27 @@ android {
         }
     }
 
+    signingConfigs {
+        getByName("debug") {
+            val customKeystorePath = (project.findProperty("DEBUG_KEYSTORE_PATH") as String?)
+                ?.takeIf { it.isNotBlank() }
+                ?: System.getenv("DEBUG_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+            if (customKeystorePath != null) {
+                val ksFile = file(customKeystorePath)
+                if (!ksFile.exists()) {
+                    throw GradleException("DEBUG_KEYSTORE_PATH does not exist: ${ksFile.absolutePath}")
+                }
+                storeFile = ksFile
+                storePassword = "android"
+                keyAlias = "androiddebugkey"
+                keyPassword = "android"
+            }
+        }
+    }
+
     buildTypes {
         debug {
+            signingConfig = signingConfigs.getByName("debug")
             isMinifyEnabled = false
             applicationIdSuffix = ""
         }

@@ -393,6 +393,86 @@ class VaultStorageManager(private val context: Context) {
             }
         }
 
+    /**
+     * Exports freshly extracted temp media files straight into public MediaStore
+     * (Movies/ReelVault, Pictures/ReelVault, or Music/ReelVault) without touching the Vault DB.
+     */
+    suspend fun exportExtractedFilesToGallery(
+        files: List<File>,
+        mediaType: MediaType,
+        title: String,
+        id: String
+    ): Result<List<Pair<Uri, String>>> = withContext(Dispatchers.IO) {
+        runCatching {
+            val validFiles = files.filter { it.exists() && it.length() > 0L }
+            require(validFiles.isNotEmpty()) { "No downloaded media files to export" }
+            val videoExts = setOf("mp4", "mkv", "webm", "mov", "m4v")
+            val audioExts = setOf("m4a", "mp3", "aac", "ogg", "opus", "flac", "wav", "weba")
+            val baseName = sanitizeFilename(title.ifBlank { "reel_${id.take(8)}" })
+
+            validFiles.mapIndexed { idx, src ->
+                val ext = src.extension.lowercase().ifBlank {
+                    when (mediaType) {
+                        MediaType.VIDEO -> "mp4"
+                        MediaType.AUDIO -> "m4a"
+                        MediaType.PHOTO -> "jpg"
+                    }
+                }
+                val isAudio = mediaType == MediaType.AUDIO || ext in audioExts
+                val isVideo = !isAudio && (mediaType == MediaType.VIDEO || ext in videoExts)
+                val slideSuffix = if (validFiles.size > 1) "_${idx + 1}" else ""
+                val displayName = "${baseName}${slideSuffix}_${id.take(6)}.$ext"
+                val mimeType = resolveMimeType(ext, isVideo = isVideo, isAudio = isAudio)
+
+                val uri = when {
+                    isAudio -> exportRawAudio(src, displayName, mimeType)
+                    isVideo -> exportRawVideo(src, displayName, mimeType)
+                    else -> exportRawImage(src, displayName, mimeType)
+                }
+                uri to mimeType
+            }
+        }
+    }
+
+    private fun exportRawAudio(src: File, displayName: String, mimeType: String): Uri {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val resolver = context.contentResolver
+            val values = ContentValues().apply {
+                put(MediaStore.Audio.Media.DISPLAY_NAME, displayName)
+                put(MediaStore.Audio.Media.MIME_TYPE, mimeType)
+                put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/ReelVault")
+                put(MediaStore.Audio.Media.IS_PENDING, 1)
+            }
+            val uri = resolver.insert(MediaStore.Audio.Media.EXTERNAL_CONTENT_URI, values)
+                ?: error("Could not create MediaStore audio entry")
+            try {
+                resolver.openOutputStream(uri)?.use { out ->
+                    FileInputStream(src).use { it.copyTo(out, bufferSize = 64 * 1024) }
+                } ?: error("Could not open MediaStore audio output stream")
+                resolver.update(
+                    uri,
+                    ContentValues().apply { put(MediaStore.Audio.Media.IS_PENDING, 0) },
+                    null,
+                    null
+                )
+                uri
+            } catch (t: Throwable) {
+                resolver.delete(uri, null, null)
+                throw t
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            val musicDir = File(
+                Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                "ReelVault"
+            ).apply { mkdirs() }
+            val outFile = File(musicDir, displayName)
+            src.copyTo(outFile, overwrite = true)
+            MediaScannerConnection.scanFile(context, arrayOf(outFile.absolutePath), arrayOf(mimeType), null)
+            Uri.fromFile(outFile)
+        }
+    }
+
     private fun exportRawVideo(src: File, displayName: String, mimeType: String): Uri {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
             val resolver = context.contentResolver
@@ -471,17 +551,29 @@ class VaultStorageManager(private val context: Context) {
         }
     }
 
-    private fun resolveMimeType(ext: String, isVideo: Boolean): String = when (ext.lowercase()) {
-        "mp4", "m4v" -> "video/mp4"
+    private fun resolveMimeType(ext: String, isVideo: Boolean, isAudio: Boolean = false): String = when (ext.lowercase()) {
+        "mp4", "m4v" -> if (isAudio) "audio/mp4" else "video/mp4"
         "mkv" -> "video/x-matroska"
-        "webm" -> "video/webm"
+        "webm" -> if (isAudio) "audio/webm" else "video/webm"
         "mov" -> "video/quicktime"
+        "m4a" -> "audio/mp4"
+        "mp3" -> "audio/mpeg"
+        "aac" -> "audio/aac"
+        "ogg" -> "audio/ogg"
+        "opus" -> "audio/opus"
+        "flac" -> "audio/flac"
+        "wav" -> "audio/wav"
+        "weba" -> "audio/webm"
         "jpg", "jpeg" -> "image/jpeg"
         "png" -> "image/png"
         "webp" -> "image/webp"
         "gif" -> "image/gif"
         "heic" -> "image/heic"
-        else -> if (isVideo) "video/mp4" else "image/jpeg"
+        else -> when {
+            isAudio -> "audio/mp4"
+            isVideo -> "video/mp4"
+            else -> "image/jpeg"
+        }
     }
 
     /**

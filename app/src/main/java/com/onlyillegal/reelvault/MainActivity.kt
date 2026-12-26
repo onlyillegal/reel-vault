@@ -776,6 +776,14 @@ class MainActivity : FragmentActivity() {
                                             onMessage = ::showToast
                                         )
                                     },
+                                    onEnqueueGallery = { url ->
+                                        scheduler.enqueue(
+                                            rawUrl = url,
+                                            category = VaultCategory.SFW,
+                                            exportToGalleryOnly = true,
+                                            onMessage = ::showToast
+                                        )
+                                    },
                                     onOpenBrowser = { showInAppBrowser = true },
                                     onRetry = { scheduler.retry(it) },
                                     onDismiss = { scheduler.cancel(it) },
@@ -1331,13 +1339,14 @@ class MainActivity : FragmentActivity() {
                         if (showInAppBrowser) {
                             InAppBrowserScreen(
                                 onClose = { showInAppBrowser = false },
-                                onDownloadStream = { streamUrl, category, referer, userAgent, cookieHeader ->
+                                onDownloadStream = { streamUrl, category, referer, userAgent, cookieHeader, exportToGalleryOnly ->
                                     scheduler.enqueue(
                                         rawUrl = streamUrl,
                                         category = category,
                                         referer = referer,
                                         userAgent = userAgent,
                                         cookieHeader = cookieHeader,
+                                        exportToGalleryOnly = exportToGalleryOnly,
                                         onMessage = ::showToast
                                     )
                                 }

@@ -8,7 +8,9 @@ import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.net.Uri
 import android.os.Build
+import android.provider.MediaStore
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.work.CoroutineWorker
@@ -34,7 +36,8 @@ class DownloadWorker(
         val url = inputData.getString(KEY_URL) ?: return Result.failure()
         val categoryName = inputData.getString(KEY_CATEGORY) ?: VaultCategory.SFW.name
         val category = runCatching { VaultCategory.valueOf(categoryName) }.getOrDefault(VaultCategory.SFW)
-        val isPrivate = category == VaultCategory.NSFW
+        val exportToGalleryOnly = inputData.getBoolean(KEY_EXPORT_TO_GALLERY_ONLY, false)
+        val isPrivate = !exportToGalleryOnly && category == VaultCategory.NSFW
         val referer = inputData.getString(KEY_REFERER)?.takeIf { it.isNotBlank() }
         val userAgent = inputData.getString(KEY_USER_AGENT)?.takeIf { it.isNotBlank() }
         val cookieHeaderOverride = inputData.getString(KEY_COOKIE_HEADER)?.takeIf { it.isNotBlank() }
@@ -50,6 +53,7 @@ class DownloadWorker(
         val progressNotifId = taskId.hashCode()
         val resultNotifId = progressNotifId xor 0x55AA
         val activeTitle = when {
+            exportToGalleryOnly -> "Saving to Gallery..."
             isPrivate -> "Downloading private item..."
             category == VaultCategory.MUSIC -> "Downloading track..."
             else -> "Downloading item..."
@@ -74,7 +78,11 @@ class DownloadWorker(
                 status = DownloadStatus.EXTRACTING,
                 progress = 0f,
                 etaSeconds = 0L,
-                title = if (isPrivate) "Private item" else "",
+                title = when {
+                    exportToGalleryOnly -> "Saving to Gallery..."
+                    isPrivate -> "Private item"
+                    else -> ""
+                },
                 errorMessage = null,
                 errorLog = null
             )
@@ -97,7 +105,7 @@ class DownloadWorker(
                     referer = referer,
                     userAgent = userAgent,
                     cookieHeaderOverride = cookieHeaderOverride,
-                    audioOnly = category == VaultCategory.MUSIC,
+                    audioOnly = !exportToGalleryOnly && category == VaultCategory.MUSIC,
                     onProgress = { progress, eta, statusLine ->
                         val now = System.currentTimeMillis()
                         val isMuxing = statusLine.contains("Merger", ignoreCase = true) ||
@@ -151,6 +159,80 @@ class DownloadWorker(
 
         return result.fold(
             onSuccess = { extracted ->
+                if (exportToGalleryOnly) {
+                    val exportResult = storage.exportExtractedFilesToGallery(
+                        files = extracted.mediaFiles,
+                        mediaType = extracted.mediaType,
+                        title = extracted.title,
+                        id = taskId
+                    )
+                    // Always delete temporary app-private files after gallery export
+                    runCatching { File(storage.tempDir, taskId).deleteRecursively() }
+                    extracted.mediaFiles.forEach { f -> runCatching { f.delete() } }
+                    extracted.thumbFile?.let { f -> runCatching { f.delete() } }
+
+                    val exported = exportResult.getOrElse { err ->
+                        val shortErr = err.message?.take(160) ?: "Gallery export failed"
+                        taskDao.updateProgress(
+                            id = taskId,
+                            status = DownloadStatus.FAILED,
+                            progress = 0f,
+                            etaSeconds = 0L,
+                            title = "${extracted.platform} → Gallery",
+                            errorMessage = shortErr,
+                            errorLog = err.stackTraceToString().take(4000)
+                        )
+                        cancelNotificationSafe(progressNotifId)
+                        postNotificationSafe(
+                            notifId = resultNotifId,
+                            notification = buildFinalNotification(
+                                notifId = resultNotifId,
+                                title = "Gallery save failed",
+                                contentText = shortErr,
+                                isError = true,
+                                category = category
+                            )
+                        )
+                        return@fold Result.failure()
+                    }
+
+                    taskDao.updateProgress(
+                        id = taskId,
+                        status = DownloadStatus.COMPLETED,
+                        progress = 1f,
+                        etaSeconds = 0L,
+                        title = "${extracted.title.ifBlank { extracted.platform }} → Gallery",
+                        errorMessage = null,
+                        errorLog = null
+                    )
+
+                    val firstExport = exported.firstOrNull()
+                    val galleryDoneText = when {
+                        exported.size > 1 -> "Saved ${exported.size} items to Gallery"
+                        extracted.mediaType == MediaType.AUDIO -> extracted.title.take(64).ifBlank { "Saved to Music/ReelVault" }
+                        extracted.mediaType == MediaType.PHOTO -> extracted.title.take(64).ifBlank { "Saved to Pictures/ReelVault" }
+                        else -> extracted.title.take(64).ifBlank { "Saved to Movies/ReelVault" }
+                    }
+                    val openIntent = buildOpenGalleryPendingIntent(
+                        notifId = resultNotifId,
+                        savedUri = firstExport?.first,
+                        mimeType = firstExport?.second
+                    )
+                    cancelNotificationSafe(progressNotifId)
+                    postNotificationSafe(
+                        notifId = resultNotifId,
+                        notification = buildFinalNotification(
+                            notifId = resultNotifId,
+                            title = "Saved to Gallery",
+                            contentText = galleryDoneText,
+                            isError = false,
+                            category = category,
+                            contentIntentOverride = openIntent
+                        )
+                    )
+                    return@fold Result.success()
+                }
+
                 val savedPaths = mutableListOf<String>()
                 var totalBytes = 0L
 
@@ -388,6 +470,37 @@ class DownloadWorker(
         )
     }
 
+    private fun buildOpenGalleryPendingIntent(
+        notifId: Int,
+        savedUri: Uri?,
+        mimeType: String?
+    ): PendingIntent {
+        val viewIntent = if (savedUri != null) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(savedUri, mimeType ?: "*/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW, MediaStore.Images.Media.EXTERNAL_CONTENT_URI).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        val safeIntent = if (viewIntent.resolveActivity(applicationContext.packageManager) != null) {
+            viewIntent
+        } else {
+            Intent(Intent.ACTION_VIEW).apply {
+                data = MediaStore.Images.Media.EXTERNAL_CONTENT_URI
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        }
+        return PendingIntent.getActivity(
+            applicationContext,
+            ("gallery_$notifId").hashCode(),
+            safeIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+    }
+
     private fun createForegroundInfo(
         notifId: Int,
         title: String,
@@ -433,7 +546,8 @@ class DownloadWorker(
         title: String,
         contentText: String,
         isError: Boolean,
-        category: VaultCategory
+        category: VaultCategory,
+        contentIntentOverride: PendingIntent? = null
     ) = NotificationCompat.Builder(applicationContext, CHANNEL_ID)
         .setSmallIcon(
             if (isError) android.R.drawable.stat_notify_error
@@ -441,7 +555,7 @@ class DownloadWorker(
         )
         .setContentTitle(title)
         .setContentText(contentText)
-        .setContentIntent(buildOpenTabPendingIntent(notifId, category))
+        .setContentIntent(contentIntentOverride ?: buildOpenTabPendingIntent(notifId, category))
         .setAutoCancel(true)
         .setOngoing(false)
         .setSilent(true)
@@ -469,6 +583,7 @@ class DownloadWorker(
         const val KEY_TASK_ID = "task_id"
         const val KEY_URL = "url"
         const val KEY_CATEGORY = "category"
+        const val KEY_EXPORT_TO_GALLERY_ONLY = "export_to_gallery_only"
         const val KEY_REFERER = "referer"
         const val KEY_USER_AGENT = "user_agent"
         const val KEY_COOKIE_HEADER = "cookie_header"

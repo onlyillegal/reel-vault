@@ -23,6 +23,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.SmartDisplay
@@ -45,6 +46,11 @@ import com.onlyillegal.reelvault.ui.components.LiquidGlassSurface
 import com.onlyillegal.reelvault.ui.theme.ReelVaultTheme
 import com.onlyillegal.reelvault.ui.theme.VaultColors
 
+private data class ResolvedShareTarget(
+    val category: VaultCategory,
+    val exportToGalleryOnly: Boolean
+)
+
 class ShareReceiverActivity : ComponentActivity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -61,10 +67,14 @@ class ShareReceiverActivity : ComponentActivity() {
             return
         }
 
-        // Check if launched directly via an Android Direct Share shortcut target
-        val shortcutCategory = resolveDirectShareCategory(intent)
-        if (shortcutCategory != null) {
-            enqueueAndClose(url, shortcutCategory)
+        // Route directly without a second tap when launched via any of the 4 Direct Share shortcuts
+        val directTarget = resolveDirectShareTarget(intent)
+        if (directTarget != null) {
+            enqueueAndClose(
+                url = url,
+                category = directTarget.category,
+                exportToGalleryOnly = directTarget.exportToGalleryOnly
+            )
             return
         }
 
@@ -125,7 +135,7 @@ class ShareReceiverActivity : ComponentActivity() {
                             )
                             Spacer(modifier = Modifier.height(18.dp))
 
-                            // Three 1-tap Liquid Glass destination icon buttons (Main Vault / Music / Private)
+                            // Four 1-tap Liquid Glass destination icon buttons (Vault / Music / Private / Gallery)
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
                                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -136,7 +146,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                         .height(60.dp)
                                         .clickable {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            enqueueAndClose(url, VaultCategory.SFW)
+                                            enqueueAndClose(url, VaultCategory.SFW, exportToGalleryOnly = false)
                                         },
                                     shape = RoundedCornerShape(22.dp),
                                     fillColor = VaultColors.GlassFill,
@@ -155,7 +165,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                         .height(60.dp)
                                         .clickable {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            enqueueAndClose(url, VaultCategory.MUSIC)
+                                            enqueueAndClose(url, VaultCategory.MUSIC, exportToGalleryOnly = false)
                                         },
                                     shape = RoundedCornerShape(22.dp),
                                     fillColor = VaultColors.GlassFill,
@@ -174,7 +184,7 @@ class ShareReceiverActivity : ComponentActivity() {
                                         .height(60.dp)
                                         .clickable {
                                             haptics.performHapticFeedback(HapticFeedbackType.LongPress)
-                                            enqueueAndClose(url, VaultCategory.NSFW)
+                                            enqueueAndClose(url, VaultCategory.NSFW, exportToGalleryOnly = false)
                                         },
                                     shape = RoundedCornerShape(22.dp),
                                     fillColor = VaultColors.GlassFill,
@@ -187,6 +197,25 @@ class ShareReceiverActivity : ComponentActivity() {
                                         modifier = Modifier.size(24.dp)
                                     )
                                 }
+                                LiquidGlassSurface(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(60.dp)
+                                        .clickable {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            enqueueAndClose(url, VaultCategory.SFW, exportToGalleryOnly = true)
+                                        },
+                                    shape = RoundedCornerShape(22.dp),
+                                    fillColor = VaultColors.GlassFill,
+                                    borderColor = VaultColors.GlassBorderSpecular
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Download,
+                                        contentDescription = "Save to Gallery",
+                                        tint = VaultColors.TextPrimary,
+                                        modifier = Modifier.size(25.dp)
+                                    )
+                                }
                             }
                         }
                     }
@@ -195,24 +224,39 @@ class ShareReceiverActivity : ComponentActivity() {
         }
     }
 
-    private fun resolveDirectShareCategory(intent: Intent?): VaultCategory? {
+    private fun resolveDirectShareTarget(intent: Intent?): ResolvedShareTarget? {
         if (intent == null) return null
+        val shortcutId = intent.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)
+        when (shortcutId) {
+            DirectShareHelper.SHORTCUT_SFW -> return ResolvedShareTarget(VaultCategory.SFW, exportToGalleryOnly = false)
+            DirectShareHelper.SHORTCUT_NSFW -> return ResolvedShareTarget(VaultCategory.NSFW, exportToGalleryOnly = false)
+            DirectShareHelper.SHORTCUT_MUSIC -> return ResolvedShareTarget(VaultCategory.MUSIC, exportToGalleryOnly = false)
+            DirectShareHelper.SHORTCUT_GALLERY -> return ResolvedShareTarget(VaultCategory.SFW, exportToGalleryOnly = true)
+        }
+        val exportGallery = intent.getBooleanExtra(DirectShareHelper.EXTRA_EXPORT_GALLERY_ONLY, false)
+        if (exportGallery) {
+            return ResolvedShareTarget(VaultCategory.SFW, exportToGalleryOnly = true)
+        }
         val explicit = intent.getStringExtra(DirectShareHelper.EXTRA_TARGET_CATEGORY)
         if (explicit != null) {
-            return runCatching { VaultCategory.valueOf(explicit) }.getOrNull()
+            val cat = runCatching { VaultCategory.valueOf(explicit) }.getOrNull() ?: return null
+            return ResolvedShareTarget(cat, exportToGalleryOnly = false)
         }
-        val shortcutId = intent.getStringExtra(ShortcutManagerCompat.EXTRA_SHORTCUT_ID)
-        return when (shortcutId) {
-            DirectShareHelper.SHORTCUT_SFW -> VaultCategory.SFW
-            DirectShareHelper.SHORTCUT_NSFW -> VaultCategory.NSFW
-            else -> null
-        }
+        return null
     }
 
-    private fun enqueueAndClose(url: String, category: VaultCategory) {
+    private fun enqueueAndClose(
+        url: String,
+        category: VaultCategory,
+        exportToGalleryOnly: Boolean
+    ) {
         val app = application as ReelVaultApp
         val appCtx = applicationContext
-        val targetCategory = if (UrlUtils.isYouTubePlaylistUrl(url) && UrlUtils.isMusicYouTubeUrl(url) && category == VaultCategory.SFW) {
+        val targetCategory = if (!exportToGalleryOnly &&
+            UrlUtils.isYouTubePlaylistUrl(url) &&
+            UrlUtils.isMusicYouTubeUrl(url) &&
+            category == VaultCategory.SFW
+        ) {
             VaultCategory.MUSIC
         } else {
             category
@@ -220,6 +264,7 @@ class ShareReceiverActivity : ComponentActivity() {
         app.downloadScheduler.enqueue(
             rawUrl = url,
             category = targetCategory,
+            exportToGalleryOnly = exportToGalleryOnly,
             onMessage = { msg ->
                 Toast.makeText(appCtx, msg, Toast.LENGTH_SHORT).show()
             }

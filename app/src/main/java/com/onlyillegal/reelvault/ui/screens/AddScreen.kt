@@ -42,6 +42,7 @@ import androidx.compose.material.icons.rounded.Article
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.ContentPaste
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.MusicNote
 import androidx.compose.material.icons.rounded.Public
@@ -93,6 +94,7 @@ import com.onlyillegal.reelvault.ui.theme.VaultColors
 fun AddScreen(
     tasks: List<DownloadTaskEntity>,
     onEnqueue: (url: String, category: VaultCategory) -> Unit,
+    onEnqueueGallery: (url: String) -> Unit = {},
     onOpenBrowser: () -> Unit,
     onRetry: (DownloadTaskEntity) -> Unit,
     onDismiss: (DownloadTaskEntity) -> Unit,
@@ -457,6 +459,40 @@ fun AddScreen(
                                 contentDescription = "Save privately",
                                 tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
                                 modifier = Modifier.size(24.dp)
+                            )
+                        }
+
+                        LiquidGlassSurface(
+                            modifier = Modifier
+                                .weight(1f)
+                                .height(58.dp)
+                                .clickable(enabled = isUrlValid) {
+                                    if (detectedPackCode != null) {
+                                        openPackPreview(detectedPackCode)
+                                    } else {
+                                        val cleaned = UrlUtils.extractFirstUrl(urlText)
+                                        if (cleaned == null) {
+                                            onShowMessage("Paste a valid link first")
+                                            requestFocusTick++
+                                        } else {
+                                            haptics.performHapticFeedback(HapticFeedbackType.LongPress)
+                                            onEnqueueGallery(cleaned)
+                                            urlText = ""
+                                            inputVisible = false
+                                            keyboard?.hide()
+                                        }
+                                    }
+                                },
+                            shape = RoundedCornerShape(22.dp),
+                            fillColor = if (isUrlValid) VaultColors.GlassFillStrong else VaultColors.GlassFillSubtle,
+                            borderColor = if (isUrlValid) config.specularBorderColor else config.defaultBorderColor,
+                            specularAlpha = if (isUrlValid) 0.12f else 0.04f
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Download,
+                                contentDescription = "Save to Gallery",
+                                tint = if (isUrlValid) VaultColors.TextPrimary else VaultColors.TextTertiary,
+                                modifier = Modifier.size(25.dp)
                             )
                         }
                     }

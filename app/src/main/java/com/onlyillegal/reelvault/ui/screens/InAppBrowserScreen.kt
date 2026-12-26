@@ -559,7 +559,8 @@ fun InAppBrowserScreen(
         category: VaultCategory,
         referer: String?,
         userAgent: String?,
-        cookieHeader: String?
+        cookieHeader: String?,
+        exportToGalleryOnly: Boolean
     ) -> Unit
 ) {
     val context = LocalContext.current
@@ -1153,52 +1154,76 @@ fun InAppBrowserScreen(
                                     )
                                 }
                             }
-                            Row(
+                            Column(
                                 modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                verticalArrangement = Arrangement.spacedBy(8.dp)
                             ) {
-                                StreamDestButton(
-                                    icon = Icons.Rounded.SmartDisplay,
-                                    label = "Vault",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        val ref = webViewRef?.url ?: currentPageUrl
-                                        val ua = webViewRef?.settings?.userAgentString
-                                        val cookie = runCatching {
-                                            CookieManager.getInstance().getCookie(stream.url)
-                                        }.getOrNull()
-                                        showStreamsSheet = false
-                                        onDownloadStream(stream.url, VaultCategory.SFW, ref, ua, cookie)
-                                    }
-                                )
-                                StreamDestButton(
-                                    icon = Icons.Rounded.Lock,
-                                    label = "Private",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        val ref = webViewRef?.url ?: currentPageUrl
-                                        val ua = webViewRef?.settings?.userAgentString
-                                        val cookie = runCatching {
-                                            CookieManager.getInstance().getCookie(stream.url)
-                                        }.getOrNull()
-                                        showStreamsSheet = false
-                                        onDownloadStream(stream.url, VaultCategory.NSFW, ref, ua, cookie)
-                                    }
-                                )
-                                StreamDestButton(
-                                    icon = Icons.Rounded.MusicNote,
-                                    label = "Music",
-                                    modifier = Modifier.weight(1f),
-                                    onClick = {
-                                        val ref = webViewRef?.url ?: currentPageUrl
-                                        val ua = webViewRef?.settings?.userAgentString
-                                        val cookie = runCatching {
-                                            CookieManager.getInstance().getCookie(stream.url)
-                                        }.getOrNull()
-                                        showStreamsSheet = false
-                                        onDownloadStream(stream.url, VaultCategory.MUSIC, ref, ua, cookie)
-                                    }
-                                )
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    StreamDestButton(
+                                        icon = Icons.Rounded.SmartDisplay,
+                                        label = "Vault",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            val ref = webViewRef?.url ?: currentPageUrl
+                                            val ua = webViewRef?.settings?.userAgentString
+                                            val cookie = runCatching {
+                                                CookieManager.getInstance().getCookie(stream.url)
+                                            }.getOrNull()
+                                            showStreamsSheet = false
+                                            onDownloadStream(stream.url, VaultCategory.SFW, ref, ua, cookie, false)
+                                        }
+                                    )
+                                    StreamDestButton(
+                                        icon = Icons.Rounded.Lock,
+                                        label = "Private",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            val ref = webViewRef?.url ?: currentPageUrl
+                                            val ua = webViewRef?.settings?.userAgentString
+                                            val cookie = runCatching {
+                                                CookieManager.getInstance().getCookie(stream.url)
+                                            }.getOrNull()
+                                            showStreamsSheet = false
+                                            onDownloadStream(stream.url, VaultCategory.NSFW, ref, ua, cookie, false)
+                                        }
+                                    )
+                                }
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    StreamDestButton(
+                                        icon = Icons.Rounded.MusicNote,
+                                        label = "Music",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            val ref = webViewRef?.url ?: currentPageUrl
+                                            val ua = webViewRef?.settings?.userAgentString
+                                            val cookie = runCatching {
+                                                CookieManager.getInstance().getCookie(stream.url)
+                                            }.getOrNull()
+                                            showStreamsSheet = false
+                                            onDownloadStream(stream.url, VaultCategory.MUSIC, ref, ua, cookie, false)
+                                        }
+                                    )
+                                    StreamDestButton(
+                                        icon = Icons.Rounded.Download,
+                                        label = "Gallery",
+                                        modifier = Modifier.weight(1f),
+                                        onClick = {
+                                            val ref = webViewRef?.url ?: currentPageUrl
+                                            val ua = webViewRef?.settings?.userAgentString
+                                            val cookie = runCatching {
+                                                CookieManager.getInstance().getCookie(stream.url)
+                                            }.getOrNull()
+                                            showStreamsSheet = false
+                                            onDownloadStream(stream.url, VaultCategory.SFW, ref, ua, cookie, true)
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -1270,53 +1295,77 @@ fun InAppBrowserScreen(
                         color = VaultColors.SavedCheck
                     )
                 }
-                Row(
+                Column(
                     modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    StreamDestButton(
-                        icon = Icons.Rounded.SmartDisplay,
-                        label = "Vault",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val ref = webViewRef?.url ?: currentPageUrl
-                            val ua = webViewRef?.settings?.userAgentString
-                            val cookie = runCatching {
-                                CookieManager.getInstance().getCookie(targetUrl)
-                            }.getOrNull()
-                            val dest = if (isYtMusicPlaylist) VaultCategory.MUSIC else VaultCategory.SFW
-                            copyPromptUrl = null
-                            onDownloadStream(targetUrl, dest, ref, ua, cookie)
-                        }
-                    )
-                    StreamDestButton(
-                        icon = Icons.Rounded.Lock,
-                        label = "Private",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val ref = webViewRef?.url ?: currentPageUrl
-                            val ua = webViewRef?.settings?.userAgentString
-                            val cookie = runCatching {
-                                CookieManager.getInstance().getCookie(targetUrl)
-                            }.getOrNull()
-                            copyPromptUrl = null
-                            onDownloadStream(targetUrl, VaultCategory.NSFW, ref, ua, cookie)
-                        }
-                    )
-                    StreamDestButton(
-                        icon = Icons.Rounded.MusicNote,
-                        label = "Music",
-                        modifier = Modifier.weight(1f),
-                        onClick = {
-                            val ref = webViewRef?.url ?: currentPageUrl
-                            val ua = webViewRef?.settings?.userAgentString
-                            val cookie = runCatching {
-                                CookieManager.getInstance().getCookie(targetUrl)
-                            }.getOrNull()
-                            copyPromptUrl = null
-                            onDownloadStream(targetUrl, VaultCategory.MUSIC, ref, ua, cookie)
-                        }
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StreamDestButton(
+                            icon = Icons.Rounded.SmartDisplay,
+                            label = "Vault",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val ref = webViewRef?.url ?: currentPageUrl
+                                val ua = webViewRef?.settings?.userAgentString
+                                val cookie = runCatching {
+                                    CookieManager.getInstance().getCookie(targetUrl)
+                                }.getOrNull()
+                                val dest = if (isYtMusicPlaylist) VaultCategory.MUSIC else VaultCategory.SFW
+                                copyPromptUrl = null
+                                onDownloadStream(targetUrl, dest, ref, ua, cookie, false)
+                            }
+                        )
+                        StreamDestButton(
+                            icon = Icons.Rounded.Lock,
+                            label = "Private",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val ref = webViewRef?.url ?: currentPageUrl
+                                val ua = webViewRef?.settings?.userAgentString
+                                val cookie = runCatching {
+                                    CookieManager.getInstance().getCookie(targetUrl)
+                                }.getOrNull()
+                                copyPromptUrl = null
+                                onDownloadStream(targetUrl, VaultCategory.NSFW, ref, ua, cookie, false)
+                            }
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        StreamDestButton(
+                            icon = Icons.Rounded.MusicNote,
+                            label = "Music",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val ref = webViewRef?.url ?: currentPageUrl
+                                val ua = webViewRef?.settings?.userAgentString
+                                val cookie = runCatching {
+                                    CookieManager.getInstance().getCookie(targetUrl)
+                                }.getOrNull()
+                                copyPromptUrl = null
+                                onDownloadStream(targetUrl, VaultCategory.MUSIC, ref, ua, cookie, false)
+                            }
+                        )
+                        StreamDestButton(
+                            icon = Icons.Rounded.Download,
+                            label = "Save to Gallery",
+                            modifier = Modifier.weight(1f),
+                            onClick = {
+                                val ref = webViewRef?.url ?: currentPageUrl
+                                val ua = webViewRef?.settings?.userAgentString
+                                val cookie = runCatching {
+                                    CookieManager.getInstance().getCookie(targetUrl)
+                                }.getOrNull()
+                                copyPromptUrl = null
+                                onDownloadStream(targetUrl, VaultCategory.SFW, ref, ua, cookie, true)
+                            }
+                        )
+                    }
                 }
                 Box(
                     modifier = Modifier

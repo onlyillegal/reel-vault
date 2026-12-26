@@ -41,6 +41,7 @@ class DownloadScheduler(
         referer: String? = null,
         userAgent: String? = null,
         cookieHeader: String? = null,
+        exportToGalleryOnly: Boolean = false,
         onMessage: ((String) -> Unit)? = null,
         onResult: ((queued: Boolean) -> Unit)? = null
     ) {
@@ -49,7 +50,7 @@ class DownloadScheduler(
 
         // Handle YouTube & YouTube Music playlists (ignoring infinite RD Mix/Radio lists)
         if (UrlUtils.isYouTubePlaylistUrl(url)) {
-            val effectiveCategory = if (UrlUtils.isMusicYouTubeUrl(url) && category == VaultCategory.SFW) {
+            val effectiveCategory = if (!exportToGalleryOnly && UrlUtils.isMusicYouTubeUrl(url) && category == VaultCategory.SFW) {
                 VaultCategory.MUSIC
             } else {
                 category
@@ -76,17 +77,20 @@ class DownloadScheduler(
                         var queuedCount = 0
                         var skippedCount = 0
                         for (itemUrl in urls) {
-                            val duplicate = reelDao.findBySourceUrl(itemUrl.trim())
-                            if (duplicate != null) {
-                                skippedCount++
-                                continue
+                            if (!exportToGalleryOnly) {
+                                val duplicate = reelDao.findBySourceUrl(itemUrl.trim())
+                                if (duplicate != null) {
+                                    skippedCount++
+                                    continue
+                                }
                             }
                             val taskId = UUID.randomUUID().toString()
                             val platform = UrlUtils.inferPlatform(itemUrl)
-                            val displayTitle = when (effectiveCategory) {
-                                VaultCategory.NSFW -> "Private clip"
-                                VaultCategory.MUSIC -> "$platform track"
-                                VaultCategory.SFW -> "$platform clip"
+                            val displayTitle = when {
+                                exportToGalleryOnly -> "$platform → Gallery"
+                                effectiveCategory == VaultCategory.NSFW -> "Private clip"
+                                effectiveCategory == VaultCategory.MUSIC -> "$platform track"
+                                else -> "$platform clip"
                             }
                             taskDao.upsert(
                                 DownloadTaskEntity(
@@ -105,13 +109,15 @@ class DownloadScheduler(
                                 category = effectiveCategory,
                                 referer = referer,
                                 userAgent = userAgent,
-                                cookieHeader = cookieHeader
+                                cookieHeader = cookieHeader,
+                                exportToGalleryOnly = exportToGalleryOnly
                             )
                             queuedCount++
                         }
                         val msg = when {
                             urls.isEmpty() -> "Playlist is empty or unavailable"
                             queuedCount == 0 -> "All $skippedCount playlist items already saved"
+                            exportToGalleryOnly -> "Queued $queuedCount playlist items to Gallery"
                             skippedCount > 0 -> "Queued $queuedCount playlist items ($skippedCount skipped)"
                             queuedCount == 1 -> "Queued 1 playlist item"
                             else -> "Queued $queuedCount playlist items"
@@ -137,20 +143,23 @@ class DownloadScheduler(
 
         val taskId = UUID.randomUUID().toString()
         val platform = UrlUtils.inferPlatform(url)
-        val displayTitle = when (category) {
-            VaultCategory.NSFW -> "Private clip"
-            VaultCategory.MUSIC -> "$platform track"
-            VaultCategory.SFW -> "$platform clip"
+        val displayTitle = when {
+            exportToGalleryOnly -> "$platform → Gallery"
+            category == VaultCategory.NSFW -> "Private clip"
+            category == VaultCategory.MUSIC -> "$platform track"
+            else -> "$platform clip"
         }
 
         appScope.launch(Dispatchers.IO) {
-            val duplicate = reelDao.findBySourceUrl(url.trim())
-            if (duplicate != null) {
-                withContext(Dispatchers.Main) {
-                    onMessage?.invoke("Already saved in vault")
-                    onResult?.invoke(false)
+            if (!exportToGalleryOnly) {
+                val duplicate = reelDao.findBySourceUrl(url.trim())
+                if (duplicate != null) {
+                    withContext(Dispatchers.Main) {
+                        onMessage?.invoke("Already saved in vault")
+                        onResult?.invoke(false)
+                    }
+                    return@launch
                 }
-                return@launch
             }
             val entity = DownloadTaskEntity(
                 id = taskId,
@@ -168,13 +177,15 @@ class DownloadScheduler(
                 category = category,
                 referer = referer,
                 userAgent = userAgent,
-                cookieHeader = cookieHeader
+                cookieHeader = cookieHeader,
+                exportToGalleryOnly = exportToGalleryOnly
             )
             withContext(Dispatchers.Main) {
-                val msg = when (category) {
-                    VaultCategory.NSFW -> "Queued privately"
-                    VaultCategory.MUSIC -> "Queued to Music"
-                    VaultCategory.SFW -> "Queued to vault"
+                val msg = when {
+                    exportToGalleryOnly -> "Queued to Gallery"
+                    category == VaultCategory.NSFW -> "Queued privately"
+                    category == VaultCategory.MUSIC -> "Queued to Music"
+                    else -> "Queued to vault"
                 }
                 onMessage?.invoke(msg)
                 onResult?.invoke(true)
@@ -183,17 +194,23 @@ class DownloadScheduler(
     }
 
     fun retry(task: DownloadTaskEntity) {
+        val isGalleryTask = task.title.endsWith("→ Gallery")
         appScope.launch(Dispatchers.IO) {
             taskDao.updateProgress(
                 id = task.id,
                 status = DownloadStatus.QUEUED,
                 progress = 0f,
                 etaSeconds = 0L,
-                title = if (task.category == VaultCategory.NSFW) "Private item" else task.title,
+                title = if (task.category == VaultCategory.NSFW && !isGalleryTask) "Private item" else task.title,
                 errorMessage = null,
                 errorLog = null
             )
-            dispatchWork(task.id, task.url, task.category)
+            dispatchWork(
+                taskId = task.id,
+                url = task.url,
+                category = task.category,
+                exportToGalleryOnly = isGalleryTask
+            )
         }
     }
 
@@ -219,12 +236,14 @@ class DownloadScheduler(
         category: VaultCategory,
         referer: String? = null,
         userAgent: String? = null,
-        cookieHeader: String? = null
+        cookieHeader: String? = null,
+        exportToGalleryOnly: Boolean = false
     ) {
         val pairs = buildList<Pair<String, Any?>> {
             add(DownloadWorker.KEY_TASK_ID to taskId)
             add(DownloadWorker.KEY_URL to url)
             add(DownloadWorker.KEY_CATEGORY to category.name)
+            add(DownloadWorker.KEY_EXPORT_TO_GALLERY_ONLY to exportToGalleryOnly)
             if (!referer.isNullOrBlank()) add(DownloadWorker.KEY_REFERER to referer)
             if (!userAgent.isNullOrBlank()) add(DownloadWorker.KEY_USER_AGENT to userAgent)
             if (!cookieHeader.isNullOrBlank()) add(DownloadWorker.KEY_COOKIE_HEADER to cookieHeader.take(4096))

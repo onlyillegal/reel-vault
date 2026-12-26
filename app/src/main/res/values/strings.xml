@@ -6,4 +6,8 @@
     <string name="share_shortcut_sfw_long">Save to Vault</string>
     <string name="share_shortcut_nsfw_short">Private</string>
     <string name="share_shortcut_nsfw_long">Save to Private</string>
+    <string name="share_shortcut_music_short">Music</string>
+    <string name="share_shortcut_music_long">Save to Music</string>
+    <string name="share_shortcut_gallery_short">Gallery</string>
+    <string name="share_shortcut_gallery_long">Save to Gallery</string>
 </resources>

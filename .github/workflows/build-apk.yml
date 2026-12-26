@@ -46,31 +46,51 @@ jobs:
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
+          KEYSTORE_PATH="$RUNNER_TEMP/persistent-debug.keystore"
           mkdir -p "$HOME/.android"
           if [ -n "$DEBUG_KEYSTORE_BASE64" ]; then
-            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$HOME/.android/debug.keystore"
-            echo "Restored persistent debug keystore from DEBUG_KEYSTORE_BASE64."
+            printf '%s' "$DEBUG_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 -d > "$KEYSTORE_PATH"
+            echo "Restored persistent debug keystore from DEBUG_KEYSTORE_BASE64 to $KEYSTORE_PATH."
           else
-            echo "::warning::DEBUG_KEYSTORE_BASE64 is not set; generating an ephemeral debug keystore."
-            if [ ! -f "$HOME/.android/debug.keystore" ]; then
-              keytool -genkeypair -v \
-                -keystore "$HOME/.android/debug.keystore" \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
+            echo "::warning::DEBUG_KEYSTORE_BASE64 is not set; generating an ephemeral debug keystore at $KEYSTORE_PATH."
+            keytool -genkeypair -v \
+              -keystore "$KEYSTORE_PATH" \
+              -storepass android \
+              -alias androiddebugkey \
+              -keypass android \
+              -keyalg RSA \
+              -keysize 2048 \
+              -validity 10000 \
+              -dname "CN=Android Debug,O=Android,C=US"
           fi
+
+          # Verify keystore integrity and fail loudly if invalid
+          KEYTOOL_OUT="$(keytool -list -v -keystore "$KEYSTORE_PATH" -storepass android -alias androiddebugkey)"
+          echo "$KEYTOOL_OUT" | grep -E "Alias name:|Owner:|Valid from:|SHA256:"
+          EXPECTED_SHA256="$(echo "$KEYTOOL_OUT" | awk -F'SHA256:' '/SHA256:/{print $2; exit}' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$EXPECTED_SHA256" ]; then
+            echo "::error::Failed to extract SHA-256 certificate digest from $KEYSTORE_PATH"
+            exit 1
+          fi
+          echo "Expected keystore SHA-256: $EXPECTED_SHA256"
+
+          # Mirror to standard Android locations as well
+          cp "$KEYSTORE_PATH" "$HOME/.android/debug.keystore"
+          if [ -n "${ANDROID_USER_HOME:-}" ] && [ "$ANDROID_USER_HOME" != "$HOME/.android" ]; then
+            mkdir -p "$ANDROID_USER_HOME"
+            cp "$KEYSTORE_PATH" "$ANDROID_USER_HOME/debug.keystore"
+            echo "Mirrored keystore to ANDROID_USER_HOME ($ANDROID_USER_HOME/debug.keystore)."
+          fi
+
+          echo "DEBUG_KEYSTORE_PATH=$KEYSTORE_PATH" >> "$GITHUB_ENV"
+          echo "EXPECTED_CERT_SHA256=$EXPECTED_SHA256" >> "$GITHUB_ENV"
 
       - name: Run unit tests & assemble signed debug APK
         run: |
           if [ -f "./gradlew" ]; then
-            ./gradlew :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+            ./gradlew :app:testDebugUnitTest :app:assembleDebug -PDEBUG_KEYSTORE_PATH="$DEBUG_KEYSTORE_PATH" --stacktrace --no-daemon
           else
-            gradle :app:testDebugUnitTest :app:assembleDebug --stacktrace --no-daemon
+            gradle :app:testDebugUnitTest :app:assembleDebug -PDEBUG_KEYSTORE_PATH="$DEBUG_KEYSTORE_PATH" --stacktrace --no-daemon
           fi
 
       - name: Verify APK signature and metadata
@@ -78,7 +98,20 @@ jobs:
           APK_PATH="app/build/outputs/apk/debug/app-debug.apk"
           ls -lh "$APK_PATH"
           APKSIGNER="$(find "$ANDROID_HOME/build-tools" -name apksigner | sort -V | tail -n 1)"
-          "$APKSIGNER" verify --verbose --print-certs "$APK_PATH"
+          SIGN_OUT="$("$APKSIGNER" verify --verbose --print-certs "$APK_PATH")"
+          echo "$SIGN_OUT"
+          APK_SHA256="$(echo "$SIGN_OUT" | awk -F'certificate SHA-256 digest:' '/certificate SHA-256 digest:/{print $2; exit}' | tr -d '[:space:]:' | tr '[:upper:]' '[:lower:]')"
+          if [ -z "$APK_SHA256" ]; then
+            echo "::error::Could not extract APK SHA-256 certificate digest from apksigner output."
+            exit 1
+          fi
+          echo "Keystore SHA-256: $EXPECTED_CERT_SHA256"
+          echo "APK      SHA-256: $APK_SHA256"
+          if [ "$APK_SHA256" != "$EXPECTED_CERT_SHA256" ]; then
+            echo "::error::APK signing certificate mismatch! Expected $EXPECTED_CERT_SHA256 but got $APK_SHA256."
+            exit 1
+          fi
+          echo "Signature verification PASSED: APK matches persistent debug keystore."
 
       - name: Upload signed debug APK artifact
         uses: actions/upload-artifact@v4
